@@ -1,0 +1,31 @@
+name: Windows 构建检查
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@835556bdbcaad4a6dc140fd68af2662b10a53df4
+        with:
+          flutter-version: '3.44.7'
+          channel: stable
+      - run: flutter pub get --enforce-lockfile
+      - run: dart analyze --fatal-infos lib test
+      - run: flutter test --no-pub
+      - run: flutter build windows --release --no-pub
+      - name: 检查程序和发布边界
+        shell: pwsh
+        run: |
+          $dir = 'build/windows/x64/runner/Release'
+          if (!(Test-Path "$dir/KiloGuard.exe")) { throw '未生成客户端' }
+          if (Get-ChildItem $dir -Recurse -File -Filter '*mpv*.dll') {
+            throw '请勿将外置音频组件打入客户端'
+          }

@@ -1,0 +1,13 @@
+KiloGuard 1.0.0
+独立维护的 Windows 衍生版本，基于 KikoFlu v3.8.2。
+上游源码 https://github.com/pa-jesusf/KikoFlu/tree/v3.8.2
+上游作者包括 Meteor-Sage 和其他贡献者。原作者及各组件权利人保留各自的版权。
+
+KiloGuard 贡献者于 2026-12-18 整理并修改本版源码，涉及 Windows 平台适配、
+网络与缓存、播放与下载恢复、安全模式、界面与翻译、刷新操作、品牌及更新源。
+本版由 https://github.com/sumusangan/KiloGuard 独立维护，
+与 KikoFlu、ASMR.ONE 均无官方隶属关系。
+
+本项目按 GNU GPL 第 3 版发布，许可全文见 LICENSE。随附耳机图标经授权
+按同一许可提供。第三方组件保留各自许可，详见 THIRD_PARTY_NOTICES.md。
+在适用法律允许的范围内，本软件不提供任何担保。
