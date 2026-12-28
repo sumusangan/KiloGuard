@@ -29,8 +29,18 @@ class _RecommendationSectionState extends ConsumerState<RecommendationSection> {
   @override
   void initState() {
     super.initState();
-    // 延迟加载，不阻塞详情页渲染
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+    // 先让文件列表和详情发出请求，快速离开时不启动额外的推荐请求。
+    Future<void>.delayed(const Duration(milliseconds: 450), () async {
+      if (!mounted || !ref.read(workDetailDisplayProvider).showRecommendations) {
+        return;
+      }
+      final api = ref.read(kikoeruApiServiceProvider);
+      final scope = api.sessionScope;
+      await api.waitForWork(widget.work.id);
+      if (!mounted || scope != api.sessionScope ||
+          !ref.read(workDetailDisplayProvider).showRecommendations) {
+        return;
+      }
       final notifier =
           ref.read(recommendationProvider(widget.work.id).notifier);
       final state = ref.read(recommendationProvider(widget.work.id));

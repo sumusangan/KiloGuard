@@ -3,7 +3,7 @@ description: KiloGuard Windows 音频客户端
 
 publish_to: 'none'
 
-version: 1.0.0+1
+version: 1.0.1+2
 
 environment:
   sdk: '>=3.12.1 <4.0.0'
@@ -28,6 +28,7 @@ dependencies:
   dio: ^5.4.0
   connectivity_plus: ^5.0.2
   http: ^1.6.0
+  http2: ^3.2.1
   translator: ^1.0.0
   
   # Audio & Video & Pdf

@@ -111,7 +111,8 @@ void main() {
     var count = 0;
     final subscription = first.stream.listen((chunk) {
       count += chunk.length;
-      if (count > 131072 && !received.isCompleted) received.complete();
+      // 等待已缓存前缀与服务器的首段全部到达，TCP 可能拆分同一次写入。
+      if (count >= 131072 + 65536 && !received.isCompleted) received.complete();
     });
     await received.future.timeout(const Duration(seconds: 5));
     final next = await session.open(44, null, {});

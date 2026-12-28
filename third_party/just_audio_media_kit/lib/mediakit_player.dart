@@ -7,6 +7,7 @@ import 'package:just_audio_platform_interface/just_audio_platform_interface.dart
 import 'package:logging/logging.dart';
 import 'package:media_kit/media_kit.dart';
 import 'src/pending_load.dart';
+import 'src/buffering.dart';
 import 'src/set_property.dart';
 
 /// An [AudioPlayerPlatform] which wraps `package:media_kit`'s [Player]
@@ -40,6 +41,20 @@ class MediaKitPlayer extends AudioPlayerPlatform {
   Duration? _duration;
   bool _playing = false;
   bool _mediaOpened = false;
+  bool _streamProbe = false;
+  BufferPolicy _policy = BufferPolicy();
+  int _wait = 1;
+
+  final _stall = Stopwatch();
+  Completer<void>? _prime;
+
+  void _updateRecovery([int? limit]) {
+    final seconds = limit ?? _policy.seconds;
+    if (_wait == seconds) return;
+    _wait = seconds;
+    unawaited(setProperty(_player, 'cache-pause-wait', seconds.toString()));
+  }
+
   int? _errorCode;
   String? _errorMessage;
   MediaKitPendingLoad? _loadCompleter;
@@ -87,10 +102,22 @@ class MediaKitPlayer extends AudioPlayerPlatform {
         final start = _currentMedia?.start;
         if (start != null) _position -= start;
         if (_position < Duration.zero) _position = Duration.zero;
+        if (_streamProbe && _mediaOpened && _playing &&
+            _processingState == ProcessingStateMessage.ready) {
+          _policy.progress(_position, _bufferedPosition, _player.state.rate);
+          _updateRecovery();
+        }
         _updatePlaybackEvent();
       }),
       _player.stream.buffering.listen((isBuffering) {
         final start = _currentMedia?.start;
+        if (isBuffering && _streamProbe && _mediaOpened && _playing &&
+            _processingState == ProcessingStateMessage.ready) {
+          _stall..reset()..start();
+          _policy.starved();
+          _updateRecovery();
+        }
+        if (!isBuffering) _stall.stop();
         if (!isBuffering && start != null && _bufferedPosition <= start) {
           // Not ready yet, will be triggered by _player.stream.buffer
           return;
@@ -117,6 +144,13 @@ class MediaKitPlayer extends AudioPlayerPlatform {
       }),
       _player.stream.buffer.listen((buffer) {
         _bufferedPosition = buffer;
+        final ahead = buffer - _position;
+        if (ahead.inMilliseconds >= 1800) _finishPrime();
+        // 低速时避免为凑够目标秒数等候过久，有实际进展再降低门槛。
+        if (_stall.isRunning && _stall.elapsed.inSeconds >= 7 && _playing &&
+            _mediaOpened && ahead.inSeconds >= 3 && _wait > ahead.inSeconds) {
+          _updateRecovery(ahead.inSeconds);
+        }
         // Detect ready for clipping audio source
         final start = _currentMedia?.start;
         if (!_player.state.buffering &&
@@ -232,10 +266,18 @@ class MediaKitPlayer extends AudioPlayerPlatform {
     ));
   }
 
+  void _finishPrime() {
+    _prime?.complete();
+    _prime = null;
+  }
+
   @override
   Future<LoadResponse> load(LoadRequest request) async {
     _logger.finest('load(${request.toMap()})');
+    _finishPrime();
+    _stall.stop();
     _mediaOpened = false;
+    _setPosition = null;
     final pendingLoad = MediaKitPendingLoad();
     _loadCompleter = pendingLoad;
     _currentIndex = request.initialIndex ?? 0;
@@ -259,21 +301,45 @@ class MediaKitPlayer extends AudioPlayerPlatform {
       final playable =
           _convertAudioSourceIntoMediaKit(request.audioSourceMessage);
       _logger.finest('playable is ${playable.toString()}');
+      // 本机音频代理给出完整长度和可跳读范围，限制格式探测，
+      // 避免高码率 WAV 在首次播放前等候数秒音频的下载。
+      final localStream = playable.uri.startsWith('http://127.0.0.1:');
+      if (localStream != _streamProbe) {
+        await setProperty(_player, 'demuxer-lavf-analyzeduration',
+            localStream ? '0.25' : '0');
+        await setProperty(_player, 'demuxer-lavf-probesize',
+            localStream ? '98304' : '0');
+        if (localStream) await setProperty(_player, 'cache-secs', '120');
+        _streamProbe = localStream;
+      }
+      _policy = BufferPolicy();
+      _wait = localStream ? _policy.seconds : 1;
+      await setProperty(_player, 'cache-pause-wait', _wait.toString());
       await _player.open(playable, play: _playing);
     }
     _mediaOpened = true;
 
-    if (request.initialPosition != null) {
+    if (request.initialPosition != null && request.initialPosition! > Duration.zero) {
       _setPosition = _position = request.initialPosition!;
     }
 
     _updatePlaybackEvent();
     final duration = await pendingLoad.future;
+    // 首次只补足很短的缓冲，快速线路满足条件后立刻放行。
+    if (_streamProbe && !_playing && _mediaOpened && _loadCompleter == pendingLoad &&
+        (request.initialPosition ?? Duration.zero) == Duration.zero &&
+        _bufferedPosition.inMilliseconds < 1800 &&
+        (duration == null || duration > const Duration(seconds: 2))) {
+      final prime = _prime = Completer<void>();
+      await prime.future.timeout(const Duration(milliseconds: 1500), onTimeout: () {});
+      if (_prime == prime) _prime = null;
+    }
     return LoadResponse(duration: duration);
   }
 
   @override
   Future<PlayResponse> play(PlayRequest request) async {
+    _finishPrime();
     _playing = true;
     if (_mediaOpened) {
       await _player.play();
@@ -340,6 +406,9 @@ class MediaKitPlayer extends AudioPlayerPlatform {
       var nativePosition = position;
       if (start != null) nativePosition += start;
       if (_player.state.duration.inSeconds > 0) {
+        _finishPrime();
+        _stall.stop();
+        _policy.seek(nativePosition);
         await _player.seek(nativePosition);
       } else {
         _setPosition = nativePosition;
@@ -399,6 +468,8 @@ class MediaKitPlayer extends AudioPlayerPlatform {
   /// Release the resources used by this player.
   Future<void> release() async {
     _logger.info('releasing player resources');
+    _finishPrime();
+    _stall.stop();
     _mediaOpened = false;
     detachGuard?.call(_player);
     await _player.dispose();

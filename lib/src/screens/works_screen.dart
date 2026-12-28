@@ -174,6 +174,11 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
     super.build(context); // 必须调用以保持状态
     ref.listen<WorksState>(worksProvider, (previous, next) {
       if (!mounted) return;
+      if (previous?.displayMode == next.displayMode &&
+          previous?.isRefreshing == true && !next.isRefreshing &&
+          next.error != null && next.works.isNotEmpty) {
+        SnackBarUtil.showInfo(context, '刷新失败，已保留原列表，请稍后重试');
+      }
       if (previous == null) return;
       if (previous.displayMode == next.displayMode) return;
 
@@ -262,7 +267,7 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
                 child: FloatingFeedToolbar(
                   modeActions: _buildModeActions(context, worksState),
                   refreshButton: PageRefreshButton(
-                    loading: worksState.isLoading,
+                    loading: worksState.isLoading || worksState.isRefreshing,
                     onRefresh: () => ref.read(worksProvider.notifier).refresh(),
                   ),
                   toolActions: _buildToolActions(
@@ -350,7 +355,7 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
       padding: padding,
       physics: ScrollOptimization.physics,
       isLoading: worksState.isLoading,
-      isRefreshing: worksState.isLoading && worksState.works.isNotEmpty,
+      isRefreshing: worksState.isRefreshing && worksState.works.isNotEmpty,
       isLoadingMore: worksState.isLoadingMore,
       hasMore: worksState.hasMore,
       error: worksState.error,
@@ -366,7 +371,7 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
               pageSize: worksState.pageSize,
               totalCount: worksState.totalCount,
               hasMore: worksState.hasMore,
-              isLoading: worksState.isLoading || worksState.isRefreshing,
+              isLoading: worksState.isLoading,
               onPreviousPage: notifier.previousPage,
               onNextPage: notifier.nextPage,
               onGoToPage: notifier.goToPage,

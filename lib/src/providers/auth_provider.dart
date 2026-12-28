@@ -11,12 +11,9 @@ import '../services/account_database.dart';
 import '../services/log_service.dart';
 import '../utils/server_utils.dart';
 
-final _log = LogService.instance;
+export '../services/kikoeru_api_service.dart' show kikoeruApiServiceProvider;
 
-// Kikoeru API Service Provider
-final kikoeruApiServiceProvider = Provider<KikoeruApiService>((ref) {
-  return KikoeruApiService();
-});
+final _log = LogService.instance;
 
 // Auth state
 class AuthState extends Equatable {
@@ -104,8 +101,16 @@ class AuthNotifier extends StateNotifier<AuthState> {
               '[Auth] Token is valid, user logged in successfully');
           return; // Token is valid, we're done
         } catch (e) {
-          _log.captureOutput('[Auth] Token validation failed: $e');
-          // Token is invalid, try to re-login with saved account
+          if (!mounted || state.token != token || state.host != host) return;
+          // 连接失败时保留上次会话，只有服务器明确拒绝凭据才重新登录。
+          if (e is KikoeruApiException && e.originalError is DioException) {
+            final status = (e.originalError as DioException).response?.statusCode;
+            if (status != 401 && status != 403) {
+              _log.captureOutput('[认证] 暂时无法验证会话，跳过重复登录');
+              return;
+            }
+          }
+          _log.captureOutput('[认证] 当前登录凭据无效');
         }
       }
 
@@ -498,7 +503,9 @@ class AuthNotifier extends StateNotifier<AuthState> {
 
   Future<void> _refreshUserInfo() async {
     try {
+      final session = _apiService.sessionScope;
       final userInfo = await _apiService.getUserInfo();
+      if (!mounted || session != _apiService.sessionScope) return;
       final user = User.fromJson(userInfo);
 
       // For official servers, verify the loggedIn field
@@ -509,6 +516,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
 
       await StorageService.setMap('current_user', user.toJson());
 
+      if (!mounted || session != _apiService.sessionScope) return;
       state = state.copyWith(currentUser: user);
     } catch (e) {
       _log.captureOutput('Failed to refresh user info: $e');

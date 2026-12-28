@@ -291,6 +291,7 @@ class AudioPlayerService {
   Future<bool> _loadTrack(
     AudioTrack track, {
     bool emitCurrentTrack = true,
+    bool deferRemote = false,
   }) async {
     final generation = ++_loadGeneration;
     final localPath = LocalFileUrl.pathFromUrl(track.url);
@@ -375,15 +376,37 @@ class AudioPlayerService {
           loaded = await _tryPlayCachedAudio(audioFilePath, track);
         }
 
+        if (generation != _loadGeneration) return false;
+        final low = StorageService.getBool('smooth_audio') == true
+            ? track.smoothUri
+            : null;
+        if (!loaded && low != null) {
+          final cached = await CacheService.settleAudioCacheDownload(
+            track.smoothHash,
+          );
+          if (generation != _loadGeneration) return false;
+          if (cached != null) {
+            CacheService.playingHash = track.smoothHash;
+            loaded = await _tryPlayCachedAudio(
+              cached, track.copyWith(hash: track.smoothHash),
+            );
+          }
+        }
         if (!loaded) {
           try {
             if (generation != _loadGeneration) return false;
             final source = CachingStreamAudioSource(
-              uri: Uri.parse(streamUrl),
-              hash: track.hash!,
+              uri: low ?? Uri.parse(streamUrl),
+              hash: low == null ? track.hash! : track.smoothHash,
+              originalUri: low == null ? null : Uri.parse(streamUrl),
+              originalHash: track.hash,
             );
+            CacheService.playingHash = source.hash;
             _streamSource = source;
-            await _player.setAudioSource(source);
+            // 启动时仅恢复暂停队列和进度，播放时再请求远程音轨。
+            final local = await source.openPlayerUri();
+            if (generation != _loadGeneration) return false;
+            await _player.setUrl(local.toString(), preload: !deferRemote);
             if (generation != _loadGeneration) return false;
             _log.captureOutput('[Audio] 流式播放并写入缓存: ${track.title}');
             loaded = true;
@@ -398,7 +421,8 @@ class AudioPlayerService {
       if (generation != _loadGeneration) return false;
       if (!loaded) {
         final streamUrl = fallbackStreamUrl ?? track.url;
-        await _player.setUrl(streamUrl);
+        CacheService.playingHash = track.hash;
+        await _player.setUrl(streamUrl, preload: !deferRemote);
         _log.captureOutput('[Audio] 使用远端播放地址');
       }
 
@@ -579,9 +603,12 @@ class AudioPlayerService {
       // 复用 CacheService 的下载 + finalize 流程，把整首流式音频写到本地缓存
 
       _log.captureOutput('[Audio] 开始预加载下一首: ${track.title}');
+      final low = StorageService.getBool('smooth_audio') == true
+          ? track.smoothUri
+          : null;
       final cachedPath = await CacheService.cacheAudioFile(
-        hash: hash,
-        url: url,
+        hash: low == null ? hash : track.smoothHash,
+        url: low?.toString() ?? url,
       );
       if (cachedPath == null) {
         _log.captureOutput('[Audio] 预加载下一首未完成: ${track.title}');
@@ -903,12 +930,16 @@ class AudioPlayerService {
       _log.captureOutput(
         '[AudioSession] Loading restored source at index=$_currentIndex',
       );
-      if (!await _loadTrack(_queue[_currentIndex], emitCurrentTrack: false)) {
+      if (!await _loadTrack(
+        _queue[_currentIndex],
+        emitCurrentTrack: false,
+        deferRemote: true,
+      )) {
         return;
       }
 
       var restoredPosition = snapshot.position;
-      final trackDuration = _player.duration;
+      final trackDuration = duration;
       if (trackDuration != null &&
           trackDuration > Duration.zero &&
           restoredPosition >= trackDuration) {
@@ -970,13 +1001,14 @@ class AudioPlayerService {
   // Getters and Streams
   Stream<PlayerState> get playerStateStream => _player.playerStateStream;
   Stream<Duration> get positionStream => _player.positionStream;
-  Stream<Duration?> get durationStream => _player.durationStream;
+  Stream<Duration?> get durationStream =>
+      _player.durationStream.map((value) => value ?? currentTrack?.duration);
   Stream<List<AudioTrack>> get queueStream => _queueController.stream;
   Stream<AudioTrack?> get currentTrackStream => _currentTrackController.stream;
   Stream<bool> get trackLoadingStream => _trackLoadingController.stream;
 
   Duration get position => _player.position;
-  Duration? get duration => _player.duration;
+  Duration? get duration => _player.duration ?? currentTrack?.duration;
   bool get playing => _player.playing;
   PlayerState get playerState => _player.playerState;
 

@@ -27,6 +27,8 @@ class MainScreen extends ConsumerStatefulWidget {
 
 class _MainScreenState extends ConsumerState<MainScreen> {
   int _currentIndex = 0;
+  // 首次访问才挂载，避免后台标签页在启动时争用网络。已访问的页面保留滚动位置。
+  final _visited = <int>{0};
   static const int _settingsTabIndex = 3;
 
   // 使用 PageStorageBucket 来保存页面状态
@@ -91,6 +93,7 @@ class _MainScreenState extends ConsumerState<MainScreen> {
     }
 
     setState(() {
+      _visited.add(index);
       _currentIndex = index;
     });
 
@@ -166,6 +169,7 @@ class _MainScreenState extends ConsumerState<MainScreen> {
                         child: IndexedStack(
                           index: _currentIndex,
                           children: List.generate(_screens.length, (index) {
+                          if (!_visited.contains(index)) return const SizedBox.shrink();
                             return HeroMode(
                               enabled: index == _currentIndex,
                               child: PageTranslationTab(active: index == _currentIndex, child: _screens[index]),
@@ -353,6 +357,7 @@ class _MainScreenState extends ConsumerState<MainScreen> {
                       child: IndexedStack(
                         index: _currentIndex,
                         children: List.generate(_screens.length, (index) {
+                          if (!_visited.contains(index)) return const SizedBox.shrink();
                           return HeroMode(
                             enabled: index == _currentIndex,
                             child: PageTranslationTab(active: index == _currentIndex, child: _screens[index]),

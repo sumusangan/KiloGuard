@@ -902,7 +902,7 @@ final audioGainSettingsProvider =
 /// 分页大小设置
 class PageSizeNotifier extends StateNotifier<int> {
   static const String _preferenceKey = 'page_size_preference';
-  static const int defaultSize = 40;
+  static const int defaultSize = 20;
 
   PageSizeNotifier() : super(defaultSize) {
     _loadPreference();

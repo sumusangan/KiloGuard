@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
@@ -8,11 +9,43 @@ import '../models/work.dart';
 import '../utils/server_utils.dart';
 import '../services/storage_service.dart';
 import 'cache_service.dart';
+import 'windows-api.dart';
 import 'log_service.dart';
 
 final _log = LogService.instance;
 
 void _logOutput(Object? object) => _log.captureOutput(object.toString());
+
+// 快照与校验标记成对使用。只有服务器明确返回 304 才能把旧页当作本次结果。
+Future<Map<String, dynamic>> requestListing(
+  Dio dio,
+  Map<String, dynamic> query,
+  Map<String, dynamic>? snapshot,
+  void Function(List<int>)? preview,
+) async {
+  final tag = snapshot?['_listingTag'];
+  final validate = tag is String && tag.length <= 512 &&
+      RegExp(r'^(?:W/)?"[!#-~]*"$').hasMatch(tag) &&
+      snapshot?['works'] is List && snapshot?['pagination'] is Map;
+  final response = await dio.get(
+    '/api/works',
+    queryParameters: query,
+    options: Options(
+      headers: {if (validate) 'If-None-Match': tag},
+      extra: {if (preview != null) 'listingPreview': preview},
+      validateStatus: (code) => code == 200 || (validate && code == 304),
+    ),
+  );
+  if (response.statusCode == 304) return snapshot!;
+  final data = response.data as Map<String, dynamic>;
+  data.remove('_listingTag');
+  final next = response.headers['etag']?.firstOrNull;
+  final policy = response.headers['cache-control']?.join(',').toLowerCase();
+  if (next != null && !(policy?.contains('no-store') ?? false)) {
+    data['_listingTag'] = next;
+  }
+  return data;
+}
 
 class KikoeruApiService {
   static const String remoteHost = ServerUtils.defaultRemoteHost;
@@ -27,9 +60,11 @@ class KikoeruApiService {
 
   KikoeruApiService() {
     _dio = Dio()
-      ..httpClientAdapter = IOHttpClientAdapter(
-        createHttpClient: () =>
-            HttpClient()..idleTimeout = const Duration(seconds: 60),
+      ..httpClientAdapter = WindowsApiAdapter(
+        IOHttpClientAdapter(
+          createHttpClient: () =>
+              HttpClient()..idleTimeout = const Duration(seconds: 60),
+        ),
       );
     _setupInterceptors();
   }
@@ -77,8 +112,9 @@ class KikoeruApiService {
           // Handle errors globally
           _logOutput('API Error: ${error.message}');
 
-          // 自动重试连接超时错误（仅重试一次）
-          if (error.type == DioExceptionType.connectionTimeout &&
+          // 只重试幂等读取，避免登录和修改操作重复提交。
+          if (error.requestOptions.method == 'GET' &&
+              error.type == DioExceptionType.connectionTimeout &&
               error.requestOptions.extra['retried'] != true) {
             _logOutput('Connection timeout detected, retrying once...');
 
@@ -475,6 +511,8 @@ class KikoeruApiService {
     String? sort,
     int? subtitle,
     int? seed,
+    Map<String, dynamic>? snapshot,
+    void Function(List<int>)? onPreview,
   }) async {
     if (_isOfficialServer) {
       return _getWorksOfficial(
@@ -484,6 +522,8 @@ class KikoeruApiService {
         sort: sort,
         subtitle: subtitle,
         seed: seed,
+        onPreview: onPreview,
+        snapshot: snapshot,
       );
     } else {
       return _getWorksCustom(
@@ -498,12 +538,14 @@ class KikoeruApiService {
   }
 
   Future<Map<String, dynamic>> _getWorksOfficial({
+    Map<String, dynamic>? snapshot,
     int page = 1,
     int pageSize = 40,
     String? order,
     String? sort,
     int? subtitle,
     int? seed,
+    void Function(List<int>)? onPreview,
   }) async {
     try {
       final queryParams = {
@@ -515,11 +557,7 @@ class KikoeruApiService {
         'seed': seed ?? (21),
       };
 
-      final response = await _dio.get(
-        '/api/works',
-        queryParameters: queryParams,
-      );
-      return response.data;
+      return await requestListing(_dio, queryParams, snapshot, onPreview);
     } catch (e) {
       throw KikoeruApiException('Failed to get works', e);
     }
@@ -749,7 +787,82 @@ class KikoeruApiService {
     );
   }
 
+  String get sessionScope => CacheService.scope(
+    _host,
+    jsonEncode([_token, StorageService.serverCookieHeaders]),
+  );
+
+  bool _warming = false;
+  DateTime? _lastWarm;
+  // 只预取鼠标明确停留的单个作品，点击时复用同一请求，不访问音频内容。
+  Future<void> warmWork(int id) async {
+    if (_warming ||
+        _host == null ||
+        !ServerUtils.preferredHosts.contains(Uri.parse(_host!).host))
+      return;
+    final now = DateTime.now();
+    if (_lastWarm != null &&
+        now.difference(_lastWarm!) < const Duration(seconds: 3))
+      return;
+    _lastWarm = now;
+    _warming = true;
+    try {
+      await Future.wait<Object>([getWorkTracks(id), getWork(id)]);
+    } on KikoeruApiException {
+      _logOutput('[预取] 请求未完成，打开页面时可重新加载');
+    } finally {
+      _warming = false;
+    }
+  }
+
+  final _pendingDetails =
+      <(String, int, int, bool), Future<Map<String, dynamic>>>{};
+  // 推荐查询通常同时请求多个标签，先让当前作品的关键请求释放带宽。
+  Future<void> waitForWork(int id) async {
+    final scope = sessionScope;
+    final epoch = CacheService.epoch;
+    final waiting = <Future<Object>>[];
+    for (final refresh in [false, true]) {
+      final key = (scope, epoch, id, refresh);
+      final detail = _pendingDetails[key];
+      final tracks = _pendingTracks[key];
+      if (detail != null) waiting.add(detail);
+      if (tracks != null) waiting.add(tracks);
+    }
+    if (waiting.isEmpty) return;
+    try {
+      await Future.wait(waiting);
+    } on KikoeruApiException {
+      // 页面负责展示原请求错误，推荐列表仍可使用已有的标签。
+    }
+  }
+
+  final _pendingLists = <String, Future<Map<String, dynamic>>>{};
+
+  Future<Map<String, dynamic>> loadListing(
+    String key,
+    Future<Map<String, dynamic>> Function() fetch,
+  ) => _pendingLists.putIfAbsent(
+    key,
+    () => fetch().whenComplete(() {
+      _pendingLists.remove(key);
+    }),
+  );
+
   Future<Map<String, dynamic>> getWork(
+    int workId, {
+    bool forceRefresh = false,
+  }) {
+    final key = (sessionScope, CacheService.epoch, workId, forceRefresh);
+    return _pendingDetails.putIfAbsent(
+      key,
+      () => _readWork(workId, forceRefresh: forceRefresh).whenComplete(() {
+        _pendingDetails.remove(key);
+      }),
+    );
+  }
+
+  Future<Map<String, dynamic>> _readWork(
     int workId, {
     bool forceRefresh = false,
   }) async {
@@ -784,11 +897,21 @@ class KikoeruApiService {
             ? '[API] 强制刷新作品详情: $workId'
             : '[API] 作品详情缓存未命中，从网络获取: $workId',
       );
-      final response = await _dio.get('/api/work/$workId?v=2');
+      // 游客使用网页的公开详情，登录时保留个人评分和收藏进度。
+      final publicInfo =
+          (_token ?? '').isEmpty &&
+          StorageService.serverCookieHeaders.isEmpty &&
+          workId >= 1000000 &&
+          ServerUtils.preferredHosts.contains(Uri.parse(_host!).host);
+      final response = await _dio.get(
+        publicInfo
+            ? '/api/workInfo/${workId.toString().padLeft(8, '0')}'
+            : '/api/work/$workId?v=2',
+      );
       final data = response.data as Map<String, dynamic>;
 
       // 3. 保存到缓存
-      await CacheService.storePage(pageKey, data, cacheEpoch);
+      _persistPage(pageKey, data, cacheEpoch);
 
       return data;
     } catch (e) {
@@ -824,7 +947,7 @@ class KikoeruApiService {
       final data = metadataResponse.data as Map<String, dynamic>;
 
       // 3. 保存到缓存
-      await CacheService.storePage(pageKey, data, cacheEpoch);
+      _persistPage(pageKey, data, cacheEpoch);
 
       return data;
     } catch (e) {
@@ -1264,11 +1387,19 @@ class KikoeruApiService {
 
   // Tracks API
   // 并发打开同一作品时共享文件列表请求，切换账号、服务器或强制刷新时隔离。
-  final _pendingTracks =
-      <(String?, String?, int, bool), Future<List<dynamic>>>{};
+  // 写入失败只影响下次命中，不能让已经成功的网络请求在界面报错。
+  void _persistPage(String key, Object value, int epoch) {
+    unawaited(
+      CacheService.storePage(key, value, epoch).catchError(
+        (Object error) => _log.warning('写入页面缓存失败：${error.runtimeType}'),
+      ),
+    );
+  }
+
+  final _pendingTracks = <(String, int, int, bool), Future<List<dynamic>>>{};
 
   Future<List<dynamic>> getWorkTracks(int workId, {bool forceRefresh = false}) {
-    final key = (_host, _token, workId, forceRefresh);
+    final key = (sessionScope, CacheService.epoch, workId, forceRefresh);
     return _pendingTracks.putIfAbsent(
       key,
       () => _loadTracks(workId, forceRefresh: forceRefresh).whenComplete(() {
@@ -1298,11 +1429,19 @@ class KikoeruApiService {
       if (forceRefresh) {
         _logOutput('[API] 强制刷新作品文件列表: $workId');
       }
-      final response = await _dio.get('/api/tracks/$workId');
+      final official =
+          _host != null &&
+          ServerUtils.preferredHosts.contains(Uri.parse(_host!).host);
+      final id = official && workId >= 1000000
+          ? workId.toString().padLeft(8, '0')
+          : workId.toString();
+      final response = await _dio.get(
+        official ? '/api/tracks/$id?v=2' : '/api/tracks/$id',
+      );
       final tracks = response.data as List<dynamic>;
 
       // 3. 保存到缓存
-      await CacheService.storePage(pageKey, tracks, cacheEpoch);
+      _persistPage(pageKey, tracks, cacheEpoch);
       _logOutput('[API] 已缓存作品文件列表: $workId');
 
       return tracks;
@@ -1890,7 +2029,9 @@ class KikoeruApiService {
 
 // Provider
 final kikoeruApiServiceProvider = Provider<KikoeruApiService>((ref) {
-  return KikoeruApiService();
+  final service = KikoeruApiService();
+  ref.onDispose(service.dispose);
+  return service;
 });
 
 class KikoeruApiException implements Exception {

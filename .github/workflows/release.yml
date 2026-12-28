@@ -1,0 +1,47 @@
+name: 发布 KiloGuard 1.0.1
+on:
+  push:
+    tags: ['v1.0.1']
+permissions:
+  contents: write
+jobs:
+  release:
+    if: github.repository == 'sumusangan/KiloGuard'
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@835556bdbcaad4a6dc140fd68af2662b10a53df4
+        with:
+          flutter-version: '3.44.7'
+          channel: stable
+      - run: flutter pub get --enforce-lockfile
+      - run: dart analyze --fatal-infos lib test
+      - run: flutter test --no-pub
+      - run: flutter build windows --release --no-pub
+      - name: 下载并核验上一版依赖，生成客户端、源码与校验清单
+        shell: pwsh
+        run: |
+          $file = 'kiloguard-1.0.0-dependency-sources.zip'
+          Invoke-WebRequest "https://github.com/sumusangan/KiloGuard/releases/download/v1.0.0/$file" -OutFile "$env:RUNNER_TEMP/$file"
+          python .github/package.py
+      - name: 发布四个附件
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $dir = "$env:RUNNER_TEMP/kiloguard-publish"
+          $files = @(Get-ChildItem -File $dir | ForEach-Object FullName)
+          if ($files.Count -ne 4) { throw '发布文件不完整' }
+          $notes = @'
+          请下载 **kiloguard-1.0.1-windows-x64.zip** 并完整解压，运行 KiloGuard.exe。首次启动按提示安装独立音频组件。升级前请正常退出旧版。
+
+          - 音频支持最多三路分段预取，校验区间与交界数据，预取失败时保留主连接。
+          - 改进连续缓存、断点续传与本地读取，优化首页、详情页及音轨目录加载。
+          - 不包含个人代理配置、账号数据或 libmpv 二进制文件。
+
+          项目按 GPLv3 发布。对应源码与依赖源码见附件，下载后可用 sha256.txt 校验。
+          '@
+          gh release create v1.0.1 --verify-tag --title 'KiloGuard 1.0.1 · Windows x64' --notes $notes @files

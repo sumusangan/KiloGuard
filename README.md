@@ -33,14 +33,14 @@ KiloGuard 是基于 [KikoFlu v3.8.2](https://github.com/pa-jesusf/KikoFlu/tree/v
 
 前往 [GitHub Releases](https://github.com/sumusangan/KiloGuard/releases)，选择对应版本的 Windows x64 压缩包。
 
-以 `1.0.0` 为例，发布附件包括：
+以 `1.0.1` 为例，发布附件包括：
 
 | 文件 | 用途 |
 |---|---|
-| `kiloguard-1.0.0-windows-x64.zip` | Windows x64 客户端，普通用户下载此文件 |
+| `kiloguard-1.0.1-windows-x64.zip` | Windows x64 客户端，普通用户下载此文件 |
 | `sha256.txt` | 下载文件的 SHA-256 校验值 |
-| `kiloguard-1.0.0-source.zip` | 对应版本的项目源码和构建说明 |
-| `kiloguard-1.0.0-dependency-sources.zip` | 第三方依赖源码与许可材料 |
+| `kiloguard-1.0.1-source.zip` | 对应版本的项目源码和构建说明 |
+| `kiloguard-1.0.1-dependency-sources.zip` | 第三方依赖源码与许可材料 |
 
 1. 将客户端 ZIP **完整解压**到有写入权限的独立目录。
 2. 运行 `KiloGuard.exe`。保留同目录的 DLL 和 `data` 文件夹，不要只复制 EXE，也不要从压缩软件中直接运行。
@@ -51,7 +51,7 @@ KiloGuard 是基于 [KikoFlu v3.8.2](https://github.com/pa-jesusf/KikoFlu/tree/v
 如需核对下载文件，在 PowerShell 中运行以下命令，并将结果与同版本 `sha256.txt` 比较：
 
 ```powershell
-Get-FileHash .\kiloguard-1.0.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\kiloguard-1.0.1-windows-x64.zip -Algorithm SHA256
 ```
 
 ### 准备音频组件

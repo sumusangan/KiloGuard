@@ -3,6 +3,10 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'transport.dart';
+import 'segments.dart';
+import 'readback.dart';
+
 typedef MediaResponse = ({
   int? total,
   int? length,
@@ -11,7 +15,7 @@ typedef MediaResponse = ({
   Stream<List<int>> stream,
 });
 
-/// 播放、预取、离线下载共用同一套范围检查。每个播放源独享连接池。
+/// 只转交空闲连接。正在下载或等待响应的会话始终独占客户端，取消不会影响其他音轨。
 class AudioStreamSession {
   AudioStreamSession(
     this.uri,
@@ -20,7 +24,13 @@ class AudioStreamSession {
     this.reportError, {
     this.timeout = const Duration(seconds: 20),
     this.downloadOnly = false,
+    this.poolScope,
+    this.proxyFor,
   }) {
+    final scope = poolScope;
+    _client =
+        (scope == null ? null : _idle.remove((uri.origin, scope))) ??
+        (HttpClient()..autoUncompress = false);
     _client.connectionTimeout = timeout;
   }
 
@@ -30,7 +40,29 @@ class AudioStreamSession {
   final void Function(FileSystemException) reportError;
   final Duration timeout;
   final bool downloadOnly;
-  final _client = HttpClient()..autoUncompress = false;
+  final String? poolScope;
+  final String Function(Uri)? proxyFor;
+  AudioTransport? _transport;
+  bool _legacy = false;
+  bool _segment = false;
+
+  bool get _mediaHost =>
+      uri.scheme == 'https' &&
+      const {
+        'raw.kiko-play-niptan.one',
+        'fast.kiko-play-niptan.one',
+      }.contains(uri.host);
+  late final HttpClient _client;
+  static final _idle = <(String, String), HttpClient>{};
+
+  static void drainIdle() {
+    AudioTransport.drainIdle();
+    for (final client in _idle.values) {
+      client.close();
+    }
+    _idle.clear();
+  }
+
   final _active = <Future<void> Function()>{};
   static final _writers = <String>{};
   static bool busy(File file) {
@@ -173,19 +205,74 @@ class AudioStreamSession {
 
   Future<void> _close() async {
     _closed = true;
+    _transport?.close();
     _ranges.clear();
     final stops = _active.toList().map((stop) => stop()).toList();
-    _client.close(force: true);
+    final scope = poolScope;
+    if (!_segment &&
+        scope != null &&
+        _active.isEmpty &&
+        _opening.isEmpty &&
+        !downloadOnly) {
+      final key = (uri.origin, scope);
+      _idle.remove(key)?.close();
+      if (_idle.length >= 4) _idle.remove(_idle.keys.first)?.close();
+      _idle[key] = _client;
+    } else {
+      _client.close(force: true);
+    }
     await Future.wait([...stops, ..._opening.map((entry) => entry.future)]);
   }
 
-  Future<HttpClientResponse> _get(
+  Future<AudioResponse> _get(
     Map<String, String> headers,
     int? start,
     int? end,
     String? validator,
   ) async {
-    final req = await _client.getUrl(uri);
+    final route = proxyFor?.call(uri);
+    if (!_legacy &&
+        !downloadOnly &&
+        route != null &&
+        poolScope != null &&
+        AudioTransport.supports(uri, route)) {
+      if (_transport?.route != route) {
+        _transport?.close(reuse: false);
+        _transport = AudioTransport(uri, route, poolScope!);
+      }
+      final transport = _transport!;
+      try {
+        return await transport.open({
+          ...headers,
+          'accept-encoding': 'identity',
+          'range': 'bytes=${start ?? 0}-${end == null ? "" : end - 1}',
+          if (validator != null) 'if-range': validator,
+        });
+      } on Exception catch (e) {
+        if (!AudioTransport.canFallback(e) ||
+            _closed ||
+            route != proxyFor?.call(uri)) {
+          rethrow;
+        }
+        _legacy = true;
+        // 只回退失败的区间，尾部探测失败不能中断已在下载的正文。
+      }
+    }
+    final wait = _legacy ? const Duration(seconds: 7) : timeout;
+    final pending = _client.getUrl(uri);
+    var expired = false;
+    final req = await pending
+        .then((r) {
+          if (expired || _closed) r.abort();
+          return r;
+        })
+        .timeout(
+          wait,
+          onTimeout: () {
+            expired = true;
+            throw TimeoutException('音频建连超时', wait);
+          },
+        );
     headers.forEach(req.headers.set);
     req.headers.set('accept-encoding', 'identity');
     if (start != null || end != null) {
@@ -195,12 +282,14 @@ class AudioStreamSession {
       );
       if (validator != null) req.headers.set('if-range', validator);
     }
-    return req.close().timeout(
-      timeout,
-      onTimeout: () {
-        req.abort();
-        throw TimeoutException('等待响应头超时', timeout);
-      },
+    return AudioResponse.http(
+      await req.close().timeout(
+        wait,
+        onTimeout: () {
+          req.abort();
+          throw TimeoutException('等待响应头超时', wait);
+        },
+      ),
     );
   }
 
@@ -208,8 +297,10 @@ class AudioStreamSession {
   Future<MediaResponse> open(
     int? start,
     int? end,
-    Map<String, String> headers,
-  ) async {
+    Map<String, String> headers, {
+    PlaybackBuffer? playback,
+    bool readOnly = false,
+  }) async {
     if (_closed) throw StateError('播放源已关闭');
     final first = start ?? 0;
     if (!downloadOnly &&
@@ -226,9 +317,9 @@ class AudioStreamSession {
     var prefix = 0;
     String? validator;
     int? savedTotal;
-    HttpClientResponse? response;
+    AudioResponse? response;
     try {
-      if (!_complete) {
+      if (!_complete && !readOnly) {
         try {
           final candidate = await prepareFile();
           // 解码器重开已落盘区间时，结束旧顺序写入并保存连续前缀。
@@ -270,7 +361,9 @@ class AudioStreamSession {
       final remoteStart = first + prefix;
       var r = await _get(
         headers,
-        prefix > 0 ? remoteStart : start,
+        prefix > 0
+            ? remoteStart
+            : start ?? (downloadOnly && _mediaHost ? 0 : null),
         end,
         validator,
       );
@@ -279,8 +372,8 @@ class AudioStreamSession {
           r.statusCode != 200 &&
           (r.statusCode == 416 ||
               (r.statusCode == 206 &&
-                  (r.headers.value('etag') != validator ||
-                      r.headers.value('content-range') !=
+                  (r.header('etag') != validator ||
+                      r.header('content-range') !=
                           'bytes $remoteStart-${savedTotal! - 1}/$savedTotal')))) {
         await r.listen(null).cancel();
         response = null;
@@ -292,7 +385,7 @@ class AudioStreamSession {
           part = null;
         }
       }
-      final encoding = r.headers.value(HttpHeaders.contentEncodingHeader);
+      final encoding = r.header(HttpHeaders.contentEncodingHeader);
       if (encoding != null && encoding.toLowerCase() != 'identity') {
         throw const HttpException('不接受压缩后的音频字节区间');
       }
@@ -305,7 +398,7 @@ class AudioStreamSession {
       int? length = r.contentLength < 0 ? null : r.contentLength;
       int? total = length;
       if (partial) {
-        final m = _range.firstMatch(r.headers.value('content-range') ?? '');
+        final m = _range.firstMatch(r.header('content-range') ?? '');
         final last = m == null ? -1 : int.parse(m[2]!);
         total = m == null ? null : int.tryParse(m[3]!);
         final count = last - first - prefix + 1;
@@ -323,9 +416,8 @@ class AudioStreamSession {
         throw HttpException('下载失败（HTTP ${r.statusCode}）');
       }
       if (_closed) throw StateError('播放源已关闭');
-      final type =
-          r.headers.contentType?.toString() ?? 'application/octet-stream';
-      final tag = r.headers.value('etag');
+      final type = r.header('content-type') ?? 'application/octet-stream';
+      final tag = r.header('etag');
       if (part != null &&
           first > 0 &&
           prefix == 0 &&
@@ -359,6 +451,7 @@ class AudioStreamSession {
         tag,
         headers,
         length,
+        total != null && total == length && first == 0 ? playback : null,
       );
       return (
         total: total,
@@ -378,7 +471,7 @@ class AudioStreamSession {
   }
 
   Stream<List<int>> _forward(
-    HttpClientResponse response,
+    AudioResponse response,
     File? part,
     int start,
     int prefix,
@@ -386,11 +479,36 @@ class AudioStreamSession {
     String? tag,
     Map<String, String> headers,
     int? length,
+    PlaybackBuffer? playback,
   ) {
     final output = StreamController<List<int>>();
     final writing = part == null ? null : Completer<void>();
     if (writing != null) _writing = writing;
-    var input = StreamIterator<List<int>>(response);
+    final strong = tag != null && _strong.hasMatch(tag);
+    final parallel =
+        (playback != null || downloadOnly) &&
+        start == 0 &&
+        response.statusCode == 206 &&
+        total != null &&
+        length == total &&
+        total - prefix >= 2 * SegmentReader.stride &&
+        (strong || _mediaHost);
+    StreamIterator<List<int>> input = parallel
+        ? SegmentReader(response, prefix, total, (from, register) {
+            final child = AudioStreamSession(
+              uri,
+              prepareFile,
+              commit,
+              reportError,
+              timeout: timeout,
+              downloadOnly: downloadOnly,
+              poolScope: poolScope,
+              proxyFor: proxyFor,
+            ).._segment = true;
+            register(child.close);
+            return child._get(headers, from, null, strong ? tag : null);
+          })
+        : StreamIterator<List<int>>(response);
     Completer<void>? resume;
     Future<void>? running;
     bool stopped = false;
@@ -415,6 +533,7 @@ class AudioStreamSession {
         if (file == null || buffer.isEmpty) return;
         try {
           await file!.writeFrom(buffer.takeBytes());
+          playback?.written(position);
         } on FileSystemException catch (e) {
           if (downloadOnly) rethrow;
           reportError(e);
@@ -441,7 +560,9 @@ class AudioStreamSession {
             if (downloadOnly || prefix > 0) rethrow;
             reportError(e);
           }
-          if (prefix > 0 && !downloadOnly) {
+          if (playback != null && file != null) {
+            playback.seed(part, prefix);
+          } else if (prefix > 0 && !downloadOnly) {
             await for (final bytes in part.openRead(start, start + prefix)) {
               if (resume != null) await resume!.future;
               if (stopped) return;
@@ -479,11 +600,10 @@ class AudioStreamSession {
             final next = await _get(headers, position, end, tag);
             if (stopped ||
                 next.statusCode != 206 ||
-                (next.headers.value('content-encoding') ?? 'identity')
-                        .toLowerCase() !=
+                (next.header('content-encoding') ?? 'identity').toLowerCase() !=
                     'identity' ||
-                next.headers.value('etag') != tag ||
-                next.headers.value('content-range') !=
+                next.header('etag') != tag ||
+                next.header('content-range') !=
                     'bytes $position-${end - 1}/$total' ||
                 (next.contentLength >= 0 &&
                     next.contentLength != end - position)) {
@@ -522,7 +642,11 @@ class AudioStreamSession {
           if (!stopped &&
               position > 0 &&
               (position == total || (downloadOnly && total == null))) {
-            await commit(position);
+            if (playback == null) {
+              await commit(position);
+            } else {
+              await playback.finish(() => commit(position));
+            }
             _complete = true;
             final meta = marker(part!);
             if (await meta.exists()) await meta.delete();

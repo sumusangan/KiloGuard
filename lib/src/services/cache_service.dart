@@ -34,6 +34,11 @@ class CacheService {
   static const defaultCacheSizeLimitMB = 1000;
   static const cacheSizeLimitKey = 'cache_size_limit_mb';
   static late Directory root;
+  static bool _ready = false;
+  static final _pageWrites = <String, Future<void>>{};
+  static final _pageName = RegExp(
+    r'^work_(detail|tracks)_v2_[a-f0-9]{24}_(\d+)$',
+  );
   static late _CoverCache _covers;
   static int days = 30;
   static int limit = defaultCacheSizeLimitMB;
@@ -86,6 +91,7 @@ class CacheService {
     }
     _covers = _CoverCache(images);
     CachedNetworkImageProvider.defaultCacheManager = _covers;
+    _ready = true;
   }
 
   static Future<bool> _owned(Directory dir) async {
@@ -210,6 +216,9 @@ class CacheService {
   }
 
   static Future<void> close() async {
+    await Future.wait(_pageWrites.values.toList());
+    _ready = false;
+    AudioStreamSession.drainIdle();
     _timer?.cancel();
     _timer = null;
     await _maintenance;
@@ -355,17 +364,115 @@ class CacheService {
       .substring(0, 24);
   static int _epoch = 0;
   static int get epoch => _epoch;
+  // 首屏快照单独写入缓存目录，避免扩大 Windows 偏好设置文件。
+  static Future<Map<String, dynamic>?> readListing(
+    String key, {
+    Duration maxAge = const Duration(minutes: 15),
+  }) async {
+    try {
+      final file = await _resource(0, key, 'listing');
+      if (await FileSystemEntity.type(file.path, followLinks: false) !=
+          FileSystemEntityType.file) {
+        return null;
+      }
+      final stat = await file.stat();
+      final age = DateTime.now().difference(stat.modified);
+      if (age.isNegative ||
+          age > maxAge ||
+          stat.size > 1048576 ||
+          _expired(stat.modified)) {
+        return null;
+      }
+      final value = jsonDecode(await file.readAsString());
+      if (value is Map<String, dynamic> &&
+          value['works'] is List &&
+          value['pagination'] is Map<String, dynamic>) {
+        return value;
+      }
+    } on FileSystemException catch (e) {
+      _log.warning('作品列表快照读取失败：${e.osError?.errorCode}');
+    } on FormatException {
+      _log.warning('忽略损坏的作品列表快照');
+    }
+    return null;
+  }
+
+  static Future<void> saveListing(
+    String key,
+    Map<String, dynamic> data,
+    int epoch,
+  ) async {
+    try {
+      final file = await _resource(0, key, 'listing');
+      if (_epoch != epoch) return;
+      final bytes = utf8.encode(
+        jsonEncode({
+          'works': data['works'],
+          'pagination': data['pagination'],
+          if (data['_listingTag'] is String) '_listingTag': data['_listingTag'],
+        }),
+      );
+      if (bytes.length > 1048576) return;
+      await _save(file, (path) async {
+        await File(path).writeAsBytes(bytes);
+      });
+    } on FileSystemException catch (e) {
+      _log.warning('作品列表快照写入失败：${e.osError?.errorCode}');
+    }
+  }
+
   static Future<void> storePage(String key, Object value, int epoch) async {
-    final prefs = await StorageService.getPrefs();
-    if (epoch != _epoch) return;
-    await prefs.setString(
-      key,
-      jsonEncode([DateTime.now().millisecondsSinceEpoch, value]),
-    );
-    schedule();
+    if (!_ready || epoch != _epoch) return;
+    final match = _pageName.firstMatch(key);
+    if (match == null) return;
+    final previous = _pageWrites[key];
+    Future<void> write() async {
+      try {
+        if (previous != null) await previous;
+        final file = await _resource(int.parse(match[2]!), key, 'page');
+        if (epoch != _epoch) return;
+        final saved = await _save(file, (path) async {
+          await File(path).writeAsString(jsonEncode(value));
+        });
+        if (saved != null) {
+          final prefs = await StorageService.getPrefs();
+          if (prefs.containsKey(key)) await prefs.remove(key);
+        }
+      } on FileSystemException catch (e) {
+        _log.warning('页面缓存写入失败：${e.osError?.errorCode}');
+      }
+    }
+
+    final operation = write();
+    _pageWrites[key] = operation;
+    try {
+      await operation;
+    } finally {
+      if (identical(_pageWrites[key], operation)) _pageWrites.remove(key);
+    }
   }
 
   static Future<T?> readPage<T>(String key) async {
+    final match = _pageName.firstMatch(key);
+    if (_ready && match != null) {
+      final pending = _pageWrites[key];
+      if (pending != null) await pending;
+      try {
+        final file = await _resource(int.parse(match[2]!), key, 'page');
+        final type = await FileSystemEntity.type(file.path, followLinks: false);
+        if (type == FileSystemEntityType.file) {
+          final age = DateTime.now().difference(await file.lastModified());
+          if (age.isNegative || age >= const Duration(hours: 24)) return null;
+          final value = jsonDecode(await file.readAsString());
+          return value is T ? value : null;
+        }
+      } on FormatException {
+        return null;
+      } on FileSystemException {
+        return null;
+      }
+    }
+    // 兼容旧版本已经写入 Windows 偏好设置的缓存。
     final prefs = await StorageService.getPrefs();
     final raw = prefs.get(key);
     if (raw == null) return null;
@@ -392,6 +499,18 @@ class CacheService {
 
   static Future<void> invalidateWorkDetailCache(int workId) async {
     _epoch++;
+    if (_ready) {
+      await Future.wait(_pageWrites.values.toList());
+      final dir = await _getCacheDirectory();
+      await for (final file in dir.list(followLinks: false)) {
+        final name = p.basename(file.path);
+        if (file is File &&
+            name.startsWith('${workId}_work_detail_v2_') &&
+            name.endsWith('_${workId}_page')) {
+          await _removeFile(file);
+        }
+      }
+    }
     final prefs = await StorageService.getPrefs();
     for (final key in prefs.getKeys().where(
       (k) => k.startsWith('work_detail_') && k.endsWith('_$workId'),
@@ -673,14 +792,20 @@ class CacheService {
           continue;
         final isCover = folder == 'covers-v1';
         final obj = isCover ? images[name] : null;
-        final kind = isCover
+        final listing = folder == 'kikoeru_cache' && name.endsWith('_listing');
+        final pageFile = folder == 'kikoeru_cache' && name.endsWith('_page');
+        final kind = listing || pageFile
+            ? '作品信息'
+            : isCover
             ? '封面'
             : folder == 'kikoeru_cache'
             ? '文本及附件'
             : name.endsWith('.part') || name.endsWith('.downloading')
             ? '未完成音频'
             : '完整音频';
-        final workId = isCover
+        final workId = listing
+            ? null
+            : isCover
             ? int.tryParse(obj?.key.split('_').last ?? '')
             : folder == 'kikoeru_cache'
             ? int.tryParse(name.split('_').first)
@@ -744,6 +869,22 @@ class CacheService {
         continue;
       }
     }
+    final dir = await _getCacheDirectory();
+    await for (final file in dir.list(followLinks: false)) {
+      if (file is! File) continue;
+      final name = p.basename(file.path);
+      if (!name.contains('_work_tracks_v2_') || !name.endsWith('_page'))
+        continue;
+      final id = int.tryParse(name.split('_').first);
+      if (id == null) continue;
+      try {
+        visit(jsonDecode(await file.readAsString()), id);
+      } on FileSystemException {
+        continue;
+      } on FormatException {
+        continue;
+      }
+    }
     return result;
   }
 
@@ -768,7 +909,10 @@ class CacheService {
 
   static Future<int> _sweep(String? category, int? workId, bool all) async {
     final manual = all || category != null || workId != null;
-    if (manual) _epoch++;
+    if (manual) {
+      _epoch++;
+      await Future.wait(_pageWrites.values.toList());
+    }
     if (all || category == '未完成音频') cancelPreloads();
     final entries = await inventory(byWork: workId != null);
     final prefs = await StorageService.getPrefs();
@@ -1037,6 +1181,8 @@ class _CoverCache extends cm.CacheManager with cm.ImageCacheManager {
     : super(
         cm.Config(
           'kikoflu-private-covers-v1',
+          // 限制后台封面连接，给详情和音频留出带宽。
+          fileService: cm.HttpFileService()..concurrentFetches = 4,
           fileSystem: _CoverFiles(dir),
           repo: cm.JsonCacheInfoRepository.withFile(
             File(p.join(dir.parent.path, 'covers-v1.json')),

@@ -131,8 +131,7 @@ ao=wasapi
 audio-exclusive=yes
 audio-spdif=ac3,dts,eac3
 volume-max=400
-log-file=mpv_debug.log
-msg-level=all=v
+msg-level=all=warn
 video=no
 sub-auto=no
 ''';
@@ -148,8 +147,7 @@ sub-auto=no
       {
         configContent = '''
 volume-max=400
-log-file=mpv_debug.log
-msg-level=all=v
+msg-level=all=warn
 video=no
 sub-auto=no
 ''';

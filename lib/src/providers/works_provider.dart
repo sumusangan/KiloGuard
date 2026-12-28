@@ -4,6 +4,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:equatable/equatable.dart';
 
 import '../models/work.dart';
+import '../services/cache_service.dart';
+import '../services/listing-prefix.dart';
 import '../services/kikoeru_api_service.dart' hide kikoeruApiServiceProvider;
 import '../services/log_service.dart';
 import 'auth_provider.dart';
@@ -31,7 +33,7 @@ enum DisplayMode {
 enum LayoutType {
   list, // 列表布局
   smallGrid, // 小网格布局 (3列)
-  bigGrid // 大网格布局 (2列)
+  bigGrid, // 大网格布局 (2列)
 }
 
 class WorksModeSnapshot extends Equatable {
@@ -95,18 +97,18 @@ class WorksModeSnapshot extends Equatable {
 
   @override
   List<Object?> get props => [
-        works,
-        rawWorks,
-        isLoading,
-        isRefreshing,
-        isLoadingMore,
-        error,
-        loadMoreError,
-        currentPage,
-        totalCount,
-        hasMore,
-        isLastPage,
-      ];
+    works,
+    rawWorks,
+    isLoading,
+    isRefreshing,
+    isLoadingMore,
+    error,
+    loadMoreError,
+    currentPage,
+    totalCount,
+    hasMore,
+    isLastPage,
+  ];
 }
 
 // Works state
@@ -177,14 +179,14 @@ class WorksState extends Equatable {
 
   @override
   List<Object?> get props => [
-        layoutType,
-        sortOption,
-        sortDirection,
-        displayMode,
-        subtitleFilter,
-        basePageSize,
-        modeStates,
-      ];
+    layoutType,
+    sortOption,
+    sortDirection,
+    displayMode,
+    subtitleFilter,
+    basePageSize,
+    modeStates,
+  ];
 }
 
 // Works notifier
@@ -198,6 +200,9 @@ class WorksNotifier extends StateNotifier<WorksState> {
     values: LayoutType.values,
     fallback: LayoutType.bigGrid,
   );
+  // 只保留当前校验页，账号、筛选、页码或缓存代次变化后不复用。
+  ({String key, Map<String, dynamic> data, List<Work> rows})? _confirmed;
+
   final Map<DisplayMode, PagedRequestGate> _requestGates = {
     for (final mode in DisplayMode.values) mode: PagedRequestGate(),
   };
@@ -208,11 +213,13 @@ class WorksNotifier extends StateNotifier<WorksState> {
     int initialPageSize = 40,
     SortOrder initialSortOption = SortOrder.release,
     SortDirection initialSortDirection = SortDirection.desc,
-  }) : super(WorksState(
-          basePageSize: initialPageSize,
-          sortOption: initialSortOption,
-          sortDirection: initialSortDirection,
-        )) {
+  }) : super(
+         WorksState(
+           basePageSize: initialPageSize,
+           sortOption: initialSortOption,
+           sortDirection: initialSortDirection,
+         ),
+       ) {
     _loadLayoutPreference();
   }
 
@@ -232,8 +239,9 @@ class WorksNotifier extends StateNotifier<WorksState> {
     DisplayMode mode,
     WorksModeSnapshot Function(WorksModeSnapshot current) updater,
   ) {
-    final updatedStates =
-        Map<DisplayMode, WorksModeSnapshot>.from(state.modeStates);
+    final updatedStates = Map<DisplayMode, WorksModeSnapshot>.from(
+      state.modeStates,
+    );
     final currentSnapshot = _getModeState(mode);
     updatedStates[mode] = updater(currentSnapshot);
     state = state.copyWith(modeStates: updatedStates);
@@ -249,6 +257,15 @@ class WorksNotifier extends StateNotifier<WorksState> {
     if (state.basePageSize == newSize) return;
     state = state.copyWith(basePageSize: newSize);
     loadWorks(targetPage: 1, supersede: true);
+  }
+
+  void resetAccount() {
+    _confirmed = null;
+    for (final gate in _requestGates.values) {
+      gate.invalidate();
+    }
+    state = state.copyWith(modeStates: WorksState._createInitialModeStates());
+    unawaited(loadWorks(targetPage: 1));
   }
 
   Future<void> loadWorks({
@@ -269,12 +286,14 @@ class WorksNotifier extends StateNotifier<WorksState> {
 
     final previousPage = modeState.currentPage;
     final isAllMode = mode == DisplayMode.all;
-    final page = targetPage ??
+    final page =
+        targetPage ??
         (isAllMode ? previousPage : (refresh ? 1 : previousPage + 1));
     final shouldAppend = !isAllMode && page > 1;
 
     _log.captureOutput(
-        '[WorksProvider] Loading works - mode: $mode, page: $page, refresh: $refresh, currentPage: $previousPage, targetPage: $targetPage');
+      '[WorksProvider] Loading works - mode: $mode, page: $page, refresh: $refresh, currentPage: $previousPage, targetPage: $targetPage',
+    );
 
     _updateModeState(
       mode,
@@ -287,8 +306,13 @@ class WorksNotifier extends StateNotifier<WorksState> {
       ),
     );
 
+    Future<void>? pendingPreview;
+    Map<String, dynamic>? snapshotData;
+    List<Work>? snapshotRows;
+    var partial = false;
     try {
-      Map<String, dynamic> response;
+      final account = _apiService.sessionScope;
+      final epoch = CacheService.epoch;
 
       final pageSize = state.pageSize;
       final sortOption = state.sortOption;
@@ -298,33 +322,143 @@ class WorksNotifier extends StateNotifier<WorksState> {
       // 这样可以同时显示服务器有字幕 和 本地字幕库有字幕的作品
       const serverSubtitleParam = 0; // 始终请求所有作品，前端过滤
 
-      if (mode == DisplayMode.popular) {
-        response = await _apiService.getPopularWorks(
-          page: page,
-          pageSize: pageSize,
-          subtitle: serverSubtitleParam,
-        );
-      } else if (mode == DisplayMode.recommended) {
-        final currentUser = _ref.read(authProvider).currentUser;
-        final recommenderUuid = currentUser?.recommenderUuid ??
-            '766cc58d-7f1e-4958-9a93-913400f378dc';
+      final recommender = mode == DisplayMode.recommended
+          ? _ref.read(authProvider).currentUser?.recommenderUuid
+          : null;
+      final key = CacheService.scope(
+        account,
+        '${mode.name}/$page/$pageSize/${sortOption.name}/${sortDirection.name}/$recommender',
+      );
+      final cachePage = page == 1 || (isAllMode && page <= 5);
+      final canPreview =
+          cachePage &&
+          !append &&
+          (modeState.rawWorks.isEmpty || modeState.currentPage != page);
 
-        response = await _apiService.getRecommendedWorks(
-          recommenderUuid: recommenderUuid,
-          page: page,
-          pageSize: pageSize,
-          subtitle: serverSubtitleParam,
+      // 先读同账号同筛选条件的快照，供后续请求校验是否变更。
+      Future<void> preview() async {
+        final data = await CacheService.readListing(
+          key,
+          maxAge: isAllMode
+              ? const Duration(hours: 24)
+              : const Duration(minutes: 15),
         );
-      } else {
-        response = await _apiService.getWorks(
-          page: page,
-          order: sortOption.value,
-          sort: sortOption == SortOrder.nsfw ? 'asc' : sortDirection.value,
-          subtitle: serverSubtitleParam,
-          pageSize: pageSize,
-        );
+        if (data == null ||
+            !mounted ||
+            !requestGate.isCurrent(requestToken) ||
+            epoch != CacheService.epoch ||
+            account != _apiService.sessionScope) {
+          return;
+        }
+        try {
+          final raw = (data['works'] as List)
+              .map((v) => Work.fromJson(v as Map<String, dynamic>))
+              .toList();
+          if (raw.isEmpty) return;
+          final total = data['pagination']['totalCount'] as int? ?? raw.length;
+          if (isAllMode) {
+            snapshotData = data;
+            snapshotRows = raw;
+          }
+          if (!canPreview) return;
+          partial = false;
+          final filtered = _filterWorks(raw, _ref.read(blockedItemsProvider));
+          _updateModeState(
+            mode,
+            (s) => s.copyWith(
+              // 分页列表可直接翻页，滚动追加模式仍需等待真实页边界。
+              isLoading: !isAllMode || filtered.isEmpty,
+              rawWorks: raw,
+              works: filtered,
+              currentPage: page,
+              totalCount: total,
+              hasMore: page * pageSize < total,
+            ),
+          );
+        } on TypeError {
+          _log.warning('跳过结构不兼容的列表快照');
+        } on FormatException {
+          _log.warning('跳过格式错误的列表快照');
+        }
       }
 
+      // 只在空首屏显示已完整到达的作品，不覆盖快照、不向磁盘写入残缺页面。
+      void showFirstRows(List<int> bytes) {
+        if (!mounted ||
+            !requestGate.isCurrent(requestToken) ||
+            epoch != CacheService.epoch ||
+            account != _apiService.sessionScope)
+          return;
+        final current = _getModeState(mode);
+        if (!partial && current.rawWorks.isNotEmpty) return;
+        final rows = listingPrefix(bytes);
+        if (rows.length <= current.rawWorks.length || rows.length >= pageSize)
+          return;
+        try {
+          final raw = rows.map(Work.fromJson).toList();
+          final visible = _filterWorks(raw, _ref.read(blockedItemsProvider));
+          if (visible.isEmpty) return;
+          partial = true;
+          _updateModeState(
+            mode,
+            (s) => s.copyWith(rawWorks: raw, works: visible, hasMore: false),
+          );
+        } on TypeError {
+          _log.warning('跳过结构不兼容的首屏片段');
+        } on FormatException {
+          _log.warning('忽略格式错误的首屏片段');
+        }
+      }
+
+      final requestKey = '$epoch/$key';
+      final confirmed = _confirmed;
+      if (isAllMode && confirmed != null && confirmed.key == requestKey &&
+          identical(confirmed.rows, modeState.rawWorks)) {
+        snapshotData = confirmed.data;
+        snapshotRows = confirmed.rows;
+      } else if (cachePage && isAllMode) {
+        await preview();
+        if (!mounted || !requestGate.isCurrent(requestToken) ||
+            account != _apiService.sessionScope) {
+          return;
+        }
+        if (epoch != CacheService.epoch) snapshotData = null;
+      } else if (canPreview) {
+        // 热门和推荐没有条件请求，保持本地读取与网络并行。
+        pendingPreview = preview();
+      }
+      final response = await _apiService.loadListing(requestKey, () {
+        if (mode == DisplayMode.popular) {
+          return _apiService.getPopularWorks(
+            page: page,
+            pageSize: pageSize,
+            subtitle: serverSubtitleParam,
+          );
+        } else if (mode == DisplayMode.recommended) {
+          final recommenderUuid =
+              recommender ?? '766cc58d-7f1e-4958-9a93-913400f378dc';
+
+          return _apiService.getRecommendedWorks(
+            recommenderUuid: recommenderUuid,
+            page: page,
+            pageSize: pageSize,
+            subtitle: serverSubtitleParam,
+          );
+        } else {
+          return _apiService.getWorks(
+            snapshot: snapshotData,
+            onPreview: isAllMode && page == 1 && modeState.rawWorks.isEmpty
+                ? showFirstRows
+                : null,
+            page: page,
+            order: sortOption.value,
+            sort: sortOption == SortOrder.nsfw ? 'asc' : sortDirection.value,
+            subtitle: serverSubtitleParam,
+            pageSize: pageSize,
+          );
+        }
+      });
+      if (!mounted || !requestGate.isCurrent(requestToken)) return;
       final worksData = response['works'] as List<dynamic>?;
       final pagination = response['pagination'] as Map<String, dynamic>?;
 
@@ -332,20 +466,37 @@ class WorksNotifier extends StateNotifier<WorksState> {
         throw Exception('No works data in response');
       }
 
-      final works = worksData
-          .map((workJson) => Work.fromJson(workJson as Map<String, dynamic>))
-          .toList();
+      final unchanged = identical(response, snapshotData) && snapshotRows != null;
+      final works = unchanged
+          ? snapshotRows!
+          : worksData
+              .map((workJson) => Work.fromJson(workJson as Map<String, dynamic>))
+              .toList();
 
-      if (!requestGate.isCurrent(requestToken)) return;
+      if (!mounted || !requestGate.isCurrent(requestToken)) return;
 
+      if (!unchanged && cachePage &&
+          pagination != null &&
+          account == _apiService.sessionScope) {
+        unawaited(CacheService.saveListing(key, response, epoch));
+      }
       final latestModeState = _getModeState(mode);
-      final newRawWorks = mergePagedItems<Work, int>(
-        existing: shouldAppend ? latestModeState.rawWorks : const [],
-        incoming: works,
-        idOf: (work) => work.id,
-        replace: !shouldAppend,
-      );
+      final newRawWorks = unchanged && identical(works, confirmed?.rows)
+          ? works
+          : mergePagedItems<Work, int>(
+              existing: shouldAppend ? latestModeState.rawWorks : const [],
+              incoming: works,
+              idOf: (work) => work.id,
+              replace: !shouldAppend,
+            );
 
+      if (isAllMode) {
+        _confirmed = cachePage && response['_listingTag'] is String &&
+                pagination != null && epoch == CacheService.epoch &&
+                account == _apiService.sessionScope
+            ? (key: requestKey, data: response, rows: newRawWorks)
+            : null;
+      }
       final blockedItems = _ref.read(blockedItemsProvider);
       final filteredWorks = _filterWorks(newRawWorks, blockedItems);
 
@@ -357,7 +508,8 @@ class WorksNotifier extends StateNotifier<WorksState> {
 
       if (mode == DisplayMode.popular || mode == DisplayMode.recommended) {
         final currentTotal = filteredWorks.length;
-        hasMore = works.length >= pageSize &&
+        hasMore =
+            works.length >= pageSize &&
             currentTotal < 100 &&
             currentTotal < totalCount;
         isLastPage = !hasMore && filteredWorks.isNotEmpty;
@@ -367,7 +519,8 @@ class WorksNotifier extends StateNotifier<WorksState> {
       }
 
       _log.captureOutput(
-          '[WorksProvider] Loaded ${filteredWorks.length} works (filtered from ${newRawWorks.length}), total: ${filteredWorks.length}, hasMore: $hasMore, currentPage: $currentPage');
+        '[WorksProvider] Loaded ${filteredWorks.length} works (filtered from ${newRawWorks.length}), total: ${filteredWorks.length}, hasMore: $hasMore, currentPage: $currentPage',
+      );
 
       _updateModeState(
         mode,
@@ -386,7 +539,8 @@ class WorksNotifier extends StateNotifier<WorksState> {
         ),
       );
     } catch (e) {
-      if (!requestGate.isCurrent(requestToken)) return;
+      await pendingPreview;
+      if (!mounted || !requestGate.isCurrent(requestToken)) return;
       _log.captureOutput('Failed to load works: $e');
 
       final message = '加载失败: ${e.toString()}';
@@ -396,6 +550,9 @@ class WorksNotifier extends StateNotifier<WorksState> {
           isLoading: false,
           isRefreshing: false,
           isLoadingMore: false,
+          rawWorks: partial ? modeState.rawWorks : null,
+          works: partial ? modeState.works : null,
+          hasMore: partial ? modeState.hasMore : null,
           error: append ? null : message,
           loadMoreError: append ? message : null,
         ),
@@ -415,10 +572,7 @@ class WorksNotifier extends StateNotifier<WorksState> {
   Future<void> loadMore() async {
     final modeState = _getModeState(state.displayMode);
     if (modeState.isLoading || !modeState.hasMore) return;
-    await loadWorks(
-      targetPage: modeState.currentPage + 1,
-      append: true,
-    );
+    await loadWorks(targetPage: modeState.currentPage + 1, append: true);
   }
 
   // 跳转到指定页(仅全部模式)
@@ -430,21 +584,21 @@ class WorksNotifier extends StateNotifier<WorksState> {
     final maxPage = (state.totalCount / state.pageSize).ceil();
     if (page > maxPage && maxPage > 0) return;
 
-    await loadWorks(targetPage: page);
+    await loadWorks(targetPage: page, supersede: !state.isLoading);
   }
 
   // 下一页(仅全部模式)
   Future<void> nextPage() async {
     if (state.displayMode != DisplayMode.all) return;
     if (!state.hasMore || state.isLoading) return;
-    await loadWorks(targetPage: state.currentPage + 1);
+    await loadWorks(targetPage: state.currentPage + 1, supersede: true);
   }
 
   // 上一页(仅全部模式)
   Future<void> previousPage() async {
     if (state.displayMode != DisplayMode.all) return;
     if (state.currentPage <= 1 || state.isLoading) return;
-    await loadWorks(targetPage: state.currentPage - 1);
+    await loadWorks(targetPage: state.currentPage - 1, supersede: true);
   }
 
   void setSortOption(SortOrder option) {
@@ -610,7 +764,7 @@ final worksProvider = StateNotifierProvider<WorksNotifier, WorksState>((ref) {
     final nextUser = next;
     if (prevUser?.name != nextUser?.name || prevUser?.host != nextUser?.host) {
       _log.captureOutput('[WorksProvider] User changed, refreshing works list');
-      notifier.refresh();
+      notifier.resetAccount();
     }
   });
 

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/app_localizations.dart';
@@ -19,6 +20,11 @@ import '../widgets/responsive_dialog.dart';
 import '../widgets/settings_section.dart';
 import '../widgets/settings_option_dialog.dart';
 import '../widgets/sort_dialog.dart';
+
+final _smoothAudio = FutureProvider<bool>((ref) async {
+  final prefs = await SharedPreferences.getInstance();
+  return prefs.getBool('smooth_audio') ?? false;
+});
 
 /// 偏好设置页面
 class PreferencesScreen extends ConsumerWidget {
@@ -543,6 +549,17 @@ class PreferencesScreen extends ConsumerWidget {
                       builder: (context) => const AudioFormatSettingsScreen(),
                     ),
                   );
+                },
+              ),
+              SettingsSwitchTile(
+                icon: Icons.network_check,
+                title: '流畅播放',
+                subtitle: '从下次选曲起，优先使用服务器提供的低码率音频。本地原音和下载不受影响。',
+                value: ref.watch(_smoothAudio).asData?.value ?? false,
+                onChanged: (enabled) async {
+                  final prefs = await SharedPreferences.getInstance();
+                  await prefs.setBool('smooth_audio', enabled);
+                  if (context.mounted) ref.invalidate(_smoothAudio);
                 },
               ),
               SettingsNavigationTile(

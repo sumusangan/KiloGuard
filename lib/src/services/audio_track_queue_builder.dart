@@ -46,10 +46,12 @@ class AudioTrackQueueBuilder {
         continue;
       }
 
+      final low = FileTreeUtils.property(file, 'streamLowQualityUrl');
       tracks.add(AudioTrack(
         id: hash ?? title,
         fileIndex: firstFileIndex + index,
         url: url,
+        streamLowQualityUrl: low is String ? low : null,
         title: title,
         artist: artist,
         album: albumTitle,

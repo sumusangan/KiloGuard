@@ -13,6 +13,7 @@ import '../providers/lyric_provider.dart';
 import '../providers/settings_provider.dart';
 import '../services/download_service.dart';
 import '../services/cache_service.dart';
+import '../services/caching_stream_audio_source.dart';
 import '../services/log_service.dart';
 import '../services/translation_service.dart';
 import '../services/subtitle_match_loader.dart';
@@ -204,6 +205,7 @@ class _FileExplorerWidgetState extends ConsumerState<FileExplorerWidget> {
         _isLoading = false;
       });
 
+      CachingStreamAudioSource.warm(files);
       // 检查已下载的文件
       _checkDownloadedFiles();
 

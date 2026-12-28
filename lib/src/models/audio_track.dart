@@ -8,6 +8,23 @@ class AudioTrack extends Equatable {
   final String id;
   final String title;
   final String url;
+  final String? streamLowQualityUrl;
+
+  // 仅接受目录为同一文件明确提供的播放源，不拼接地址或传递登录令牌。
+  Uri? get smoothUri {
+    final original=Uri.tryParse(url);
+    final low=Uri.tryParse(streamLowQualityUrl??'');
+    if (original==null || original.scheme!='https' ||
+        original.host!='raw.kiko-play-niptan.one' ||
+        low==null || low.scheme!='https' || low.port!=443 ||
+        low.host!='fast.kiko-play-niptan.one'||low.userInfo.isNotEmpty||
+        low.hasQuery || low.hasFragment || !low.path.toLowerCase().endsWith('.m4a')) {
+      return null;
+    }
+    return low;
+  }
+
+  String get smoothHash => 'smooth-${hash!}';
   final String? artist;
   final String? album;
   final String? artworkUrl;
@@ -24,6 +41,7 @@ class AudioTrack extends Equatable {
     required this.id,
     required this.title,
     required this.url,
+    this.streamLowQualityUrl,
     this.artist,
     this.album,
     this.artworkUrl,
@@ -59,6 +77,7 @@ class AudioTrack extends Equatable {
       id: id ?? this.id,
       title: title ?? this.title,
       url: url ?? this.url,
+      streamLowQualityUrl: streamLowQualityUrl,
       artist: artist ?? this.artist,
       album: album ?? this.album,
       artworkUrl: artworkUrl ?? this.artworkUrl,
@@ -78,6 +97,7 @@ class AudioTrack extends Equatable {
         id,
         title,
         url,
+        streamLowQualityUrl,
         artist,
         album,
         artworkUrl,

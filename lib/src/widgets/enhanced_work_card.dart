@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'work-facts.dart';
 import 'page-translation.dart';
 import 'package:kiloguard/src/widgets/shield.dart';
@@ -104,8 +105,49 @@ class _EnhancedWorkCardState extends ConsumerState<EnhancedWorkCard> {
     setState(() => _updating = false);
   }
 
+  Timer? _intent;
+
+  void _cancelIntent() {
+    _intent?.cancel();
+    _intent = null;
+  }
+
+  @override
+  void dispose() {
+    _cancelIntent();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
+    final card = _card(context);
+    if (widget.onTap != null) return card;
+    return MouseRegion(
+      onHover: (_) {
+        _intent ??= Timer(const Duration(milliseconds: 400), () {
+          if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+            final api = ref.read(kikoeruApiServiceProvider);
+            unawaited(api.warmWork(widget.work.id));
+          }
+        });
+      },
+      onExit: (_) => _cancelIntent(),
+      child: card,
+    );
+  }
+
+  Widget _card(BuildContext context) {
+    if (ref.watch(hideCoversProvider)) {
+      return WorkNumber(
+        widget.work,
+        onTap: widget.onTap ?? () {
+          Navigator.of(context).push(MaterialPageRoute(
+            builder: (_) => WorkDetailScreen(work: widget.work),
+          ));
+        },
+        onLongPress: _onLongPress,
+      );
+    }
     final auth = ref.watch(
       authProvider.select(
         (state) => (host: state.host ?? '', token: state.token ?? ''),
@@ -141,7 +183,7 @@ class _EnhancedWorkCardState extends ConsumerState<EnhancedWorkCard> {
           );
         };
 
-    if(ref.watch(hideCoversProvider))return WorkNumber(widget.work,onTap:cardOnTap,onLongPress:_onLongPress);
+
     final isLandscape =
         MediaQuery.orientationOf(context) == Orientation.landscape;
 
