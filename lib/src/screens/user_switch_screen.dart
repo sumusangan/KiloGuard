@@ -43,8 +43,9 @@ class _UserSwitchScreenState extends ConsumerState<UserSwitchScreen> {
   Future<void> _switchUser(User user) async {
     await ref.read(authProvider.notifier).switchUser(user);
     if (mounted) {
-      Navigator.of(context).pushReplacement(
+      Navigator.of(context, rootNavigator: true).pushAndRemoveUntil(
         MaterialPageRoute(builder: (context) => const MainScreen()),
+        (_) => false,
       );
     }
   }

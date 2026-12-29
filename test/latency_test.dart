@@ -1,4 +1,7 @@
 import 'package:kiloguard/src/services/segments.dart';
+import 'package:kiloguard/src/services/audio_player_service.dart';
+import 'package:kiloguard/src/services/download_service.dart';
+import 'package:kiloguard/src/models/download_task.dart';
 import 'package:kiloguard/src/services/listing-prefix.dart';
 import 'package:kiloguard/src/services/transport.dart';
 import 'package:kiloguard/src/models/audio_track.dart';
@@ -167,6 +170,75 @@ void main() {
       expect(closed, 2);
     });
   }
+
+  test('高码率慢主路扩大预取，低码率维持两条支路，取消释放全部连接', () async {
+    final main = StreamController<List<int>>.broadcast();
+    final opened = <int>[];
+    var closed = 0;
+    SegmentReader reader(int seconds) => SegmentReader(
+      AudioResponse(main.stream, 206, 16 << 20, (_) => null),
+      0,
+      16 << 20,
+      (from, register) {
+        opened.add(from);
+        register(() async {
+          closed++;
+        });
+        return Completer<AudioResponse>().future;
+      },
+      duration: Duration(seconds: seconds),
+    );
+    final high = reader(60);
+    final low = reader(900);
+    main.add([1]);
+    await high.moveNext();
+    await low.moveNext();
+    expect(opened.length, 4);
+    await Future<void>.delayed(const Duration(milliseconds: 1600));
+    main.add([2]);
+    await low.moveNext();
+    expect(opened.length, 4);
+    await high.moveNext();
+    expect(opened.length, 9);
+    expect(opened.last - opened[7], 2 * SegmentReader.stride);
+    await high.cancel();
+    await low.cancel();
+    await main.close();
+    expect(closed, 9);
+  });
+
+  test('高码率主路停顿时补齐缺口并校验边界，不等待已卡住的连接', () async {
+    const total = 16 << 20;
+    final main = StreamController<List<int>>();
+    var closed = 0;
+    final reader = SegmentReader(
+      AudioResponse(main.stream, 206, total, (_) => null),
+      0,
+      total,
+      (from, register) async {
+        register(() async {
+          closed++;
+        });
+        if (from != 4096) return Completer<AudioResponse>().future;
+        return AudioResponse(
+          (StreamController<List<int>>()..add(Uint8List(16384))).stream,
+          206,
+          total - from,
+          (key) =>
+              key == 'content-range' ? 'bytes $from-${total - 1}/$total' : null,
+        );
+      },
+      duration: const Duration(seconds: 60),
+    );
+    main.add(Uint8List(8192));
+    expect(await reader.moveNext(), isTrue);
+    expect(await reader.moveNext().timeout(const Duration(seconds: 6)), isTrue);
+    expect(reader.current.length, 12288);
+    await reader.cancel();
+    expect(main.hasListener, isFalse);
+    expect(closed, 8);
+    await main.close();
+  });
 
   test('分段下载中途取消唤醒等待并关闭所有连接', () async {
     final main = StreamController<List<int>>();
@@ -375,10 +447,15 @@ void main() {
       version++;
       final changed = await requestListing(client, {}, disk, null);
       expect(changed['works'][0]['id'], 2);
-      final other = await CacheService.readListing(CacheService.scope('test', 'b'));
+      final other = await CacheService.readListing(
+        CacheService.scope('test', 'b'),
+      );
       expect(other, isNull);
       await requestListing(client, {}, other, null);
-      await requestListing(client, {}, {...first, '_listingTag': 'bad\r\nvalue'}, null);
+      await requestListing(client, {}, {
+        ...first,
+        '_listingTag': 'bad\r\nvalue',
+      }, null);
       expect(received, [null, 'W/"page-1"', 'W/"page-1"', null, null]);
     } finally {
       client.close(force: true);
@@ -399,9 +476,14 @@ void main() {
       try {
         await socket.first;
         if (++attempts <= 2) {
-          await stalled.future.timeout(const Duration(seconds: 10), onTimeout: () {});
+          await stalled.future.timeout(
+            const Duration(seconds: 10),
+            onTimeout: () {},
+          );
         }
-        socket.write('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+        socket.write(
+          'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n',
+        );
         await socket.flush();
       } on SocketException {
         // 客户端在校验超时后关闭了连接。
@@ -417,9 +499,16 @@ void main() {
         headers: {'If-None-Match': '"page-1"'},
       );
       final watch = Stopwatch()..start();
-      await expectLater(adapter.fetch(options, null, null), throwsA(
-        isA<DioException>().having((e) => e.type, '类型', DioExceptionType.receiveTimeout),
-      ));
+      await expectLater(
+        adapter.fetch(options, null, null),
+        throwsA(
+          isA<DioException>().having(
+            (e) => e.type,
+            '类型',
+            DioExceptionType.receiveTimeout,
+          ),
+        ),
+      );
       expect(watch.elapsedMilliseconds, inInclusiveRange(5600, 9000));
       expect(attempts, 2);
       final next = await adapter.fetch(options, null, null);
@@ -478,7 +567,10 @@ void main() {
       connector: () async {
         final up = StreamController<List<int>>();
         final down = StreamController<List<int>>();
-        final server = h2.ServerTransportConnection.viaStreams(up.stream, down.sink);
+        final server = h2.ServerTransportConnection.viaStreams(
+          up.stream,
+          down.sink,
+        );
         servers.add(server);
         final slow = servers.length == 1;
         server.incomingStreams.listen((s) {
@@ -510,7 +602,8 @@ void main() {
     final outgoing = StreamController<List<int>>();
     final incoming = StreamController<List<int>>();
     final server = h2.ServerTransportConnection.viaStreams(
-      outgoing.stream, incoming.sink,
+      outgoing.stream,
+      incoming.sink,
     );
     var connects = 0;
     final ranges = <String?>[];
@@ -518,14 +611,18 @@ void main() {
       await for (final msg in stream.incomingMessages) {
         if (msg is! h2.HeadersStreamMessage) continue;
         final fields = {
-          for (final h in msg.headers) ascii.decode(h.name): utf8.decode(h.value),
+          for (final h in msg.headers)
+            ascii.decode(h.name): utf8.decode(h.value),
         };
         final range = fields['range'];
         ranges.add(range);
         final tail = range == 'bytes=4-';
         stream.sendHeaders([
           h2.Header.ascii(':status', '206'),
-          h2.Header.ascii('content-range', tail ? 'bytes 4-7/8' : 'bytes 0-7/8'),
+          h2.Header.ascii(
+            'content-range',
+            tail ? 'bytes 4-7/8' : 'bytes 0-7/8',
+          ),
           h2.Header.ascii('content-length', tail ? '4' : '8'),
         ]);
         stream.sendData([1, 2]);
@@ -534,25 +631,36 @@ void main() {
     });
     final uri = Uri.parse('https://raw.kiko-play-niptan.one/clip.wav');
     const route = 'PROXY 127.0.0.1:7890';
-    final client = AudioTransport(uri, route, 'test', connector: () async {
-      connects++;
-      return h2.ClientTransportConnection.viaStreams(incoming.stream, outgoing.sink);
-    });
+    final client = AudioTransport(
+      uri,
+      route,
+      'test',
+      connector: () async {
+        connects++;
+        return h2.ClientTransportConnection.viaStreams(
+          incoming.stream,
+          outgoing.sink,
+        );
+      },
+    );
     try {
       expect(AudioTransport.supports(uri, route), isTrue);
       expect(AudioTransport.supports(uri, 'DIRECT'), isFalse);
-      expect(AudioTransport.supports(uri.replace(host:'example.org'), route), isFalse);
+      expect(
+        AudioTransport.supports(uri.replace(host: 'example.org'), route),
+        isFalse,
+      );
       final responses = await Future.wait([
         client.open({'range': 'bytes=0-'}),
         client.open({'range': 'bytes=4-'}),
       ]);
       expect(await responses.first.first, [1, 2]);
       expect(responses.last.header('content-range'), 'bytes 4-7/8');
-      expect(await responses.last.expand((c) => c).toList(), [1,2,3,4]);
+      expect(await responses.last.expand((c) => c).toList(), [1, 2, 3, 4]);
       expect(connects, 1);
       expect(ranges, ['bytes=0-', 'bytes=4-']);
     } finally {
-      client.close(reuse:false);
+      client.close(reuse: false);
       await server.terminate();
     }
   });
@@ -595,23 +703,38 @@ void main() {
         hash: '321/77$begin',
       );
       try {
-        final first = await source.request(0).timeout(const Duration(seconds: 3));
+        final first = await source
+            .request(0)
+            .timeout(const Duration(seconds: 3));
         expect(first.sourceLength, stop);
-        final chunk = Uint8List.fromList(await first.stream.first.timeout(const Duration(seconds: 3)));
-        expect(ByteData.sublistView(chunk).getUint32(4, Endian.little), stop - 8);
-        final reopened = await source.request(begin).timeout(const Duration(seconds: 3));
+        final chunk = Uint8List.fromList(
+          await first.stream.first.timeout(const Duration(seconds: 3)),
+        );
+        expect(
+          ByteData.sublistView(chunk).getUint32(4, Endian.little),
+          stop - 8,
+        );
+        final reopened = await source
+            .request(begin)
+            .timeout(const Duration(seconds: 3));
         release.complete();
         expect(reopened.contentLength, stop - begin);
-        expect(await reopened.stream.expand((c) => c).toList(), bytes.sublist(begin,stop));
+        expect(
+          await reopened.stream.expand((c) => c).toList(),
+          bytes.sublist(begin, stop),
+        );
         final seek = await source.request(7400, 7500);
-        expect(await seek.stream.expand((c) => c).toList(), bytes.sublist(7400,7500));
+        expect(
+          await seek.stream.expand((c) => c).toList(),
+          bytes.sublist(7400, 7500),
+        );
         expect(requests, 1);
         final path = await CacheService.getCachedAudioFile('321/77$begin');
         expect(await File(path!).readAsBytes(), bytes);
       } finally {
         if (!release.isCompleted) release.complete();
         await source.disposeStream();
-        await server.close(force:true);
+        await server.close(force: true);
       }
     });
   }
@@ -619,9 +742,18 @@ void main() {
   test('流畅音轨与原音缓存隔离，拒绝未知域名，旧版队列仍能还原', () {
     const source = 'https://raw.kiko-play-niptan.one/test.wav';
     const low = 'https://fast.kiko-play-niptan.one/test.m4a';
-    const track = AudioTrack(id:'a', hash:'1/2', title:'a', url:source, streamLowQualityUrl:low);
+    const track = AudioTrack(
+      id: 'a',
+      hash: '1/2',
+      title: 'a',
+      url: source,
+      streamLowQualityUrl: low,
+    );
     expect(track.smoothHash, isNot(track.hash));
-    expect(AudioTrack.fromJson(track.copyWith().toJson()).smoothUri.toString(), low);
+    expect(
+      AudioTrack.fromJson(track.copyWith().toJson()).smoothUri.toString(),
+      low,
+    );
     final old = track.toJson()..remove('streamLowQualityUrl');
     expect(AudioTrack.fromJson(old).smoothUri, isNull);
     old['streamLowQualityUrl'] = 'https://example.org/test.m4a';
@@ -635,18 +767,22 @@ void main() {
       final outgoing = StreamController<List<int>>();
       final incoming = StreamController<List<int>>();
       final server = h2.ServerTransportConnection.viaStreams(
-        outgoing.stream, incoming.sink,
+        outgoing.stream,
+        incoming.sink,
       );
       servers.add(server);
       server.incomingStreams.listen((stream) async {
         await for (final msg in stream.incomingMessages) {
           if (msg is! h2.HeadersStreamMessage) continue;
           final fields = {
-            for (final h in msg.headers) ascii.decode(h.name): utf8.decode(h.value),
+            for (final h in msg.headers)
+              ascii.decode(h.name): utf8.decode(h.value),
           };
           requests.add(fields);
           if (fields['if-none-match'] == '"v1"') {
-            stream.sendHeaders([h2.Header.ascii(':status', '304')], endStream: true);
+            stream.sendHeaders([
+              h2.Header.ascii(':status', '304'),
+            ], endStream: true);
           } else {
             stream.sendHeaders([
               h2.Header.ascii(':status', '200'),
@@ -659,32 +795,47 @@ void main() {
           }
         }
       });
-      return h2.ClientTransportConnection.viaStreams(incoming.stream, outgoing.sink);
+      return h2.ClientTransportConnection.viaStreams(
+        incoming.stream,
+        outgoing.sink,
+      );
     }
 
     const host = 'api.asmr-200.com';
     final session = ProxySession(host, '127.0.0.1:7890', connector: connect);
     Future<ResponseBody> fetch(String path, {bool validate = false}) =>
-        session.get(RequestOptions(path: 'https://$host/api/$path', headers: {
-          if (validate) 'If-None-Match': '"v1"',
-        }), null);
+        session.get(
+          RequestOptions(
+            path: 'https://$host/api/$path',
+            headers: {if (validate) 'If-None-Match': '"v1"'},
+          ),
+          null,
+        );
     try {
       // 首次握手期间若后备已返回，不再发送请求，连接仍供后续访问复用。
       await expectLater(
-        session.get(RequestOptions(path: 'https://$host/api/works'), null,
-            needed: () => false),
+        session.get(
+          RequestOptions(path: 'https://$host/api/works'),
+          null,
+          needed: () => false,
+        ),
         throwsA(isA<HttpException>()),
       );
       expect(requests, isEmpty);
       expect(session.isReady, isTrue);
       expect(servers, hasLength(1));
-      final both = await Future.wait([fetch('works?page=1'), fetch('tracks/42')]);
+      final both = await Future.wait([
+        fetch('works?page=1'),
+        fetch('tracks/42'),
+      ]);
       expect(servers, hasLength(1));
       for (final response in both) {
         expect(response.statusCode, 200);
         expect(response.headers['etag'], ['"v1"']);
-        expect(utf8.decode(await response.stream.expand((b) => b).toList()),
-            '{"title":"测试"}');
+        expect(
+          utf8.decode(await response.stream.expand((b) => b).toList()),
+          '{"title":"测试"}',
+        );
       }
       final validated = await fetch('works?page=1', validate: true);
       expect(validated.statusCode, 304);
@@ -769,7 +920,13 @@ void main() {
     server.listen((req) async {
       ports.add(req.connectionInfo!.remotePort);
       final r = req.response;
-      if (req.uri.path.startsWith('/music')) {
+      if (req.uri.path == '/no-tag') {
+        r.contentLength = 262144;
+        r.add(List.filled(262144, 3));
+      } else if (req.uri.path.startsWith('/limited/')) {
+        r.contentLength = 32768;
+        r.add(List.filled(32768, 7));
+      } else if (req.uri.path.startsWith('/music')) {
         r.contentLength = 4;
         r.add([1, 2, 3, 4]);
       } else {
@@ -941,7 +1098,9 @@ void main() {
             got.complete();
           }
         },
-        onDone: () { if (!done.isCompleted) done.complete(); },
+        onDone: () {
+          if (!done.isCompleted) done.complete();
+        },
         onError: done.completeError,
       );
       await got.future.timeout(const Duration(seconds: 3));
@@ -995,7 +1154,10 @@ void main() {
     server.listen((req) async {
       if (req.headers.value('range') == 'bytes=2300000-') {
         req.response.statusCode = 206;
-        req.response.headers.set('content-range', 'bytes 2300000-${all.length - 1}/${all.length}');
+        req.response.headers.set(
+          'content-range',
+          'bytes 2300000-${all.length - 1}/${all.length}',
+        );
         req.response.contentLength = all.length - 2300000;
         req.response.add(all.sublist(2300000));
         await req.response.close();
@@ -1035,13 +1197,18 @@ void main() {
       final span = await source.request(123, 1600000);
       final tail = await source.request(1599990, 1600000);
       final jump = await source.request(512);
-      final checks = Future.wait([span, tail].map((item) async {
-        final output = BytesBuilder(copy: false);
-        await for (final chunk in item.stream) {
-          output.add(chunk);
-        }
-        expect(listEquals(output.takeBytes(), all.sublist(item.offset!, 1600000)), isTrue);
-      }));
+      final checks = Future.wait(
+        [span, tail].map((item) async {
+          final output = BytesBuilder(copy: false);
+          await for (final chunk in item.stream) {
+            output.add(chunk);
+          }
+          expect(
+            listEquals(output.takeBytes(), all.sublist(item.offset!, 1600000)),
+            isTrue,
+          );
+        }),
+      );
       final bytes = BytesBuilder(copy: false);
       await for (final c in jump.stream) {
         if (!release.isCompleted) release.complete();
@@ -1080,7 +1247,8 @@ void main() {
 
   test('相关推荐等待当前作品请求，其他作品不受影响', () async {
     var finished = false;
-    final detail = api.getWork(173, forceRefresh: true)
+    final detail = api
+        .getWork(173, forceRefresh: true)
         .whenComplete(() => finished = true);
     await api.waitForWork(174);
     expect(finished, isFalse);
@@ -1140,6 +1308,207 @@ void main() {
     expect(await CacheService.readListing(account), isNull);
   });
 
+  test('提前预加载仅在本地就绪且未关闭时触发', () {
+    bool ready(
+      int left,
+      int ahead, {
+      bool local = false,
+      bool early = true,
+      int threshold = 10,
+    }) => AudioPlayerService.preloadReady(
+      remaining: Duration(seconds: left),
+      threshold: Duration(seconds: threshold),
+      ahead: Duration(seconds: ahead),
+      local: local,
+      early: early,
+    );
+    expect(ready(60, 30), isFalse);
+    expect(ready(60, 30, local: true), isTrue);
+    expect(ready(60, 30, local: true, early: false), isFalse);
+    expect(ready(60, 30, local: true, threshold: 0), isFalse);
+    expect(ready(8, 3), isFalse);
+    expect(ready(8, 6), isTrue);
+    expect(ready(2, 2), isTrue);
+    expect(ready(0, 0), isFalse);
+  });
+
+  test('锁定音频在过期后仍可播放，解锁才自动淘汰', () async {
+    const hash = '789001/4242';
+    final file = await CacheService.prepareAudioCacheTempFile(hash);
+    await file.writeAsBytes([1, 2, 3, 4]);
+    expect(
+      await CacheService.finalizeAudioCacheFile(hash, expectedSize: 4),
+      isTrue,
+    );
+    final saved = File(file.path.substring(0, file.path.length - 5));
+    final old = DateTime.now().subtract(const Duration(days: 90));
+    await CacheService.pin(789001, true);
+    await saved.setLastModified(old);
+    await CacheService.clean();
+    expect(await CacheService.getCachedAudioFile(hash), saved.path);
+    await CacheService.pin(789001, false);
+    await saved.setLastModified(old);
+    await CacheService.clean();
+    expect(await saved.exists(), isFalse);
+  });
+
+  test('定时、暂停和让出带宽期间不发请求，恢复后复用完整缓存', () async {
+    final service = DownloadService.instance;
+    final folder = await dir.createTemp('scheduled-');
+    await StorageService.setString('custom_download_path', folder.path);
+    final start = DateTime.now().add(const Duration(hours: 1));
+    await service.configure(
+      concurrent: 1,
+      kib: 128,
+      restore: true,
+      start: start,
+    );
+    const hash = '884400/42';
+    final before = ports.length;
+    final task = await service.addTask(
+      workId: 884400,
+      workTitle: '样例',
+      fileName: 'track.mp3',
+      downloadUrl: 'http://127.0.0.1:${server.port}/music/3',
+      hash: hash,
+    );
+    expect(service.tasks.last.status, DownloadStatus.pending);
+    await service.pauseTasks([task.id]);
+    service.playbackBusy(true);
+    await service.configure(concurrent: 2, kib: 0, restore: false);
+    expect(service.tasks.last.status, DownloadStatus.paused);
+    await service.resumeTasks([task.id]);
+    expect(service.tasks.last.status, DownloadStatus.pending);
+    final f = await CacheService.prepareAudioCacheTempFile(hash);
+    await f.writeAsBytes([1, 2, 3, 4]);
+    await CacheService.finalizeAudioCacheFile(hash, expectedSize: 4);
+    final done = service.tasksStream.firstWhere(
+      (t) =>
+          t.last.status == DownloadStatus.completed ||
+          t.last.status == DownloadStatus.failed,
+    );
+    service.playbackBusy(false);
+    final result = (await done.timeout(const Duration(seconds: 6))).last;
+    expect(result.status, DownloadStatus.completed, reason: result.error);
+    expect(result.downloadedBytes, 4);
+    expect(ports.length, before);
+    expect(StorageService.getInt('transfer_parallel'), 2);
+    await service.deleteTask(task.id);
+  });
+  for (final queued in [false, true]) {
+    test(queued ? '暂停释放下载名额，删除不等待连接超时' : '无校验标识时短暂停继续消费同一响应', () async {
+      final service = DownloadService.instance;
+      final folder = await dir.createTemp('pause-');
+      await StorageService.setString('custom_download_path', folder.path);
+      await service.configure(concurrent: 1, kib: 128, restore: false);
+      final before = ports.length;
+      final active = service.tasksStream.firstWhere(
+        (ts) => ts.any(
+          (t) =>
+              t.downloadedBytes > 0 && t.status == DownloadStatus.downloading,
+        ),
+      );
+      final task = await service.addTask(
+        workId: 884501,
+        workTitle: '测试',
+        fileName: 'pause.mp3',
+        downloadUrl: 'http://127.0.0.1:${server.port}/no-tag',
+        hash: '884501/1',
+      );
+      await active.timeout(const Duration(seconds: 5));
+      if (!queued) {
+        await service.addTask(
+          workId: 884503,
+          workTitle: '同批暂停',
+          fileName: 'pending.mp3',
+          downloadUrl: 'http://127.0.0.1:${server.port}/limited/3',
+          hash: '884503/1',
+        );
+      }
+      await service.pauseTasks(service.tasks.map((t) => t.id));
+      final offset = service.tasks.first.downloadedBytes;
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(service.tasks.first.downloadedBytes, offset);
+      final done = service.tasksStream.firstWhere(
+        (ts) => ts.any((t) => t.status == DownloadStatus.completed),
+      );
+      if (queued) {
+        await service.addTask(
+          workId: 884502,
+          workTitle: '测试',
+          fileName: 'other.mp3',
+          downloadUrl: 'http://127.0.0.1:${server.port}/limited/2',
+          hash: '884502/1',
+        );
+      } else {
+        await service.resumeTasks([task.id]);
+      }
+      final results = await done.timeout(const Duration(seconds: 6));
+      expect(ports.length, before + (queued ? 2 : 1));
+      expect(
+        results
+            .singleWhere((t) => t.status == DownloadStatus.completed)
+            .downloadedBytes,
+        queued ? 32768 : 262144,
+      );
+      for (final item in results) {
+        await service.deleteTask(item.id);
+      }
+    });
+  }
+  test('两部作品共用一个下载名额和限速，定时到点才能开始', () async {
+    final service = DownloadService.instance;
+    final before = ports.length;
+    final statuses = <int>[];
+    final sub = service.tasksStream.listen(
+      (tasks) => statuses.add(
+        tasks.where((t) => t.status == DownloadStatus.downloading).length,
+      ),
+    );
+    addTearDown(sub.cancel);
+    await service.configure(
+      concurrent: 1,
+      kib: 64,
+      restore: false,
+      start: DateTime.now().add(const Duration(minutes: 1)),
+    );
+    for (final id in [884411, 884412]) {
+      await service.addTask(
+        workId: id,
+        workTitle: '测试',
+        fileName: 'download.mp3',
+        downloadUrl: 'http://127.0.0.1:${server.port}/limited/$id',
+        hash: '$id/1',
+      );
+    }
+    expect(ports.length, before);
+    final sw = Stopwatch()..start();
+    final done = service.tasksStream.firstWhere(
+      (tasks) =>
+          tasks.length == 2 &&
+          tasks.every(
+            (t) =>
+                t.status == DownloadStatus.completed ||
+                t.status == DownloadStatus.failed,
+          ),
+    );
+    await service.configure(
+      concurrent: 1,
+      kib: 64,
+      restore: false,
+      start: DateTime.now().add(const Duration(milliseconds: 200)),
+    );
+    final results = await done.timeout(const Duration(seconds: 10));
+    expect(results.map((t) => t.downloadedBytes), [32768, 32768]);
+    expect(ports.length, before + 2);
+    expect(statuses, contains(1));
+    expect(statuses, isNot(contains(2)));
+    expect(sw.elapsedMilliseconds, greaterThanOrEqualTo(1100));
+    for (final t in results) {
+      await service.deleteTask(t.id);
+    }
+    await service.configure(concurrent: 3, kib: 0, restore: false);
+  });
   test('连续播放复用空闲连接，代理变化后使用新连接', () async {
     Future<int> play(String scope, int index) async {
       final file = File('${dir.path}/$index.part');
@@ -1153,6 +1522,11 @@ void main() {
       try {
         final res = await session.open(null, null, {});
         expect(await res.stream.expand((e) => e).toList(), [1, 2, 3, 4]);
+        expect(session.firstByteMs, isNotNull);
+        expect(session.receivedBytes, 4);
+        expect(session.mediaBytes, 4);
+        expect(session.savedBytes, 4);
+        expect(session.activeRequests, 0);
         return ports.last;
       } finally {
         await session.close();

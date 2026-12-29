@@ -25,6 +25,7 @@ class AudioStreamSession {
     this.timeout = const Duration(seconds: 20),
     this.downloadOnly = false,
     this.poolScope,
+    this.mediaDuration,
     this.proxyFor,
   }) {
     final scope = poolScope;
@@ -38,6 +39,7 @@ class AudioStreamSession {
   final Future<File> Function() prepareFile;
   final Future<void> Function(int) commit;
   final void Function(FileSystemException) reportError;
+  final Duration? mediaDuration;
   final Duration timeout;
   final bool downloadOnly;
   final String? poolScope;
@@ -45,6 +47,29 @@ class AudioStreamSession {
   AudioTransport? _transport;
   bool _legacy = false;
   bool _segment = false;
+  int receivedBytes = 0, savedBytes = 0;
+  int? firstByteMs, mediaBytes;
+  final _first = Stopwatch();
+  int _helpers = 0;
+  int get activeRequests => _active.length + _helpers;
+  AudioStreamSession? _parent;
+
+  AudioResponse _observe(AudioResponse response) {
+    final sink = _parent ?? this;
+    return AudioResponse(
+      response.map((chunk) {
+        if (chunk.isNotEmpty) {
+          sink.firstByteMs ??= sink._first.elapsedMilliseconds;
+          sink._first.stop();
+          sink.receivedBytes += chunk.length;
+        }
+        return chunk;
+      }),
+      response.statusCode,
+      response.contentLength,
+      response.header,
+    );
+  }
 
   bool get _mediaHost =>
       uri.scheme == 'https' &&
@@ -177,6 +202,7 @@ class AudioStreamSession {
   Future<void> download(
     Map<String, String> headers, {
     void Function(int, int)? progress,
+    Future<void> Function(int)? pace,
   }) async {
     if (!downloadOnly) throw StateError('需要独立下载会话');
     for (var attempt = 0; ; attempt++) {
@@ -184,6 +210,7 @@ class AudioStreamSession {
         final data = await open(null, null, headers);
         var count = _downloadedPrefix;
         await for (final bytes in data.stream) {
+          if (pace != null) await pace(bytes.length);
           count += bytes.length;
           progress?.call(count, data.total ?? -1);
         }
@@ -225,6 +252,17 @@ class AudioStreamSession {
   }
 
   Future<AudioResponse> _get(
+    Map<String, String> headers,
+    int? start,
+    int? end,
+    String? validator,
+  ) async {
+    if (firstByteMs == null && !_first.isRunning) _first.start();
+    final response = await _request(headers, start, end, validator);
+    return downloadOnly ? response : _observe(response);
+  }
+
+  Future<AudioResponse> _request(
     Map<String, String> headers,
     int? start,
     int? end,
@@ -442,6 +480,8 @@ class AudioStreamSession {
         }
       }
       _downloadedPrefix = prefix;
+      if (total != null) mediaBytes = total;
+      if (part != null) savedBytes = first + prefix;
       final stream = _forward(
         r,
         part,
@@ -505,9 +545,14 @@ class AudioStreamSession {
               poolScope: poolScope,
               proxyFor: proxyFor,
             ).._segment = true;
-            register(child.close);
+            child._parent = this;
+            _helpers++;
+            register(() {
+              _helpers--;
+              return child.close();
+            });
             return child._get(headers, from, null, strong ? tag : null);
-          })
+          }, duration: playback != null && _mediaHost ? mediaDuration : null)
         : StreamIterator<List<int>>(response);
     Completer<void>? resume;
     Future<void>? running;
@@ -533,6 +578,7 @@ class AudioStreamSession {
         if (file == null || buffer.isEmpty) return;
         try {
           await file!.writeFrom(buffer.takeBytes());
+          savedBytes = position;
           playback?.written(position);
         } on FileSystemException catch (e) {
           if (downloadOnly) rethrow;

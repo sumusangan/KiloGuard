@@ -23,6 +23,8 @@ import '../providers/audio_provider.dart';
 import '../providers/lyric_provider.dart';
 import '../providers/settings_provider.dart';
 import '../utils/file_tree_utils.dart';
+import '../utils/file_icon_utils.dart';
+import 'listening-progress.dart';
 import '../utils/snackbar_util.dart';
 import 'file_tree_actions.dart';
 import 'file_tree_view.dart';
@@ -587,7 +589,7 @@ class _OfflineFileExplorerWidgetState
   Widget? _buildFileMetadata(BuildContext context, FileTreeEntry entry) {
     if (entry.isFolder) return null;
 
-    return FutureBuilder<int?>(
+    final size = FutureBuilder<int?>(
       future: _fileSizeResolver.resolveOffline(
         item: entry.item,
         workId: widget.work.id,
@@ -610,6 +612,11 @@ class _OfflineFileExplorerWidgetState
         );
       },
     );
+    if (!FileIconUtils.isAudioFile(entry.item)) return size;
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      size,
+      ListeningProgress.file(entry.item, widget.work.id),
+    ]);
   }
 
   Widget? _buildFileActions(BuildContext context, FileTreeEntry entry) {

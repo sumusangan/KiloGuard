@@ -2,6 +2,7 @@ import 'src/widgets/sound-guard.dart';
 import 'src/widgets/shield.dart';
 import 'src/providers/settings_provider.dart';
 import 'dart:async';
+import 'src/widgets/floating-player.dart';
 import 'dart:io';
 import 'dart:convert';
 import 'package:flutter/material.dart';
@@ -189,6 +190,10 @@ void main(List<String> args) async {
     // Initialize window manager for the new window
     await windowManager.ensureInitialized();
 
+    if (argument['playerOwner'] is String) {
+      runApp(FloatingPlayer(argument['playerOwner'] as String));
+      return;
+    }
     runApp(DesktopFloatingLyric(windowId: windowId, arguments: argument));
     return;
   }
@@ -236,6 +241,8 @@ Future<void> _startMainWindow() async {
   {
     final runtime = await prepareAudioRuntime();
     await _configureMpv();
+    // 使用 mpv 原生倍速，避免独立变调模式在调速时覆盖均衡器。
+    JustAudioMediaKit.pitch = false;
     JustAudioMediaKit.ensureInitialized(libmpv: runtime);
   }
 
@@ -401,6 +408,11 @@ class _KiloGuardAppState extends ConsumerState<KiloGuardApp>
     _closing = true;
     try {
       await soundGuard.shutdown();
+      try {
+        await PlayerWindow.close();
+      } on Exception catch (error) {
+        LogService.instance.captureOutput('关闭悬浮播放器失败：$error');
+      }
       await PlaybackHistoryService.instance.flushNow(
         reason: FlushReason.dispose,
       );

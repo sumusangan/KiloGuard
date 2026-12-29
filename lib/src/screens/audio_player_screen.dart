@@ -5,6 +5,7 @@ import 'package:kiloguard/src/widgets/shield.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import '../widgets/audio-panel.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -298,6 +299,7 @@ class _AudioPlayerScreenState extends ConsumerState<AudioPlayerScreen> {
         ),
       ),
       actions: [
+        const AudioToolButton(),
         const PageTranslationButton(),
         if (!ref.watch(hideCoversProvider))
           Consumer(

@@ -18,6 +18,7 @@ import '../utils/snackbar_util.dart';
 import '../widgets/radio_option_group.dart';
 import '../widgets/responsive_dialog.dart';
 import '../widgets/settings_section.dart';
+import '../widgets/backup-tile.dart';
 import '../widgets/settings_option_dialog.dart';
 import '../widgets/sort_dialog.dart';
 
@@ -529,6 +530,7 @@ class PreferencesScreen extends ConsumerWidget {
           const SizedBox(height: 16),
           SettingsSectionList(
             children: [
+              const BackupTile(),
               SettingsNavigationTile(
                 icon: Icons.playlist_play,
                 title: S.of(context).audioTapPlaylistMode,

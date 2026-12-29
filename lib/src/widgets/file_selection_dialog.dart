@@ -39,7 +39,8 @@ class _FileSelectionDialogState extends ConsumerState<FileSelectionDialog> {
     super.initState();
     final source = widget.work.children;
     _files = source != null && ref.read(hideCoversProvider)
-        ? FileTreeUtils.audioTree(source) : source;
+        ? FileTreeUtils.audioTree(source)
+        : source;
     _initializeSelection();
     _checkDownloadedFiles();
   }
@@ -47,7 +48,8 @@ class _FileSelectionDialogState extends ConsumerState<FileSelectionDialog> {
   void _initializeSelection() {
     void processChildren(List<AudioFile> children) {
       for (final file in children) {
-        if ((file.type == 'file' || file.type == 'audio') && file.hash != null) {
+        if ((file.type == 'file' || file.type == 'audio') &&
+            file.hash != null) {
           _selectedFiles[file.hash!] = false;
           _downloadedFiles[file.hash!] = false;
           _queuedFiles[file.hash!] = false;
@@ -134,7 +136,8 @@ class _FileSelectionDialogState extends ConsumerState<FileSelectionDialog> {
       for (final item in items) {
         final itemPath = _getItemPath(parentPath, item);
 
-        if ((item.type == 'file' || item.type == 'audio') && item.hash != null) {
+        if ((item.type == 'file' || item.type == 'audio') &&
+            item.hash != null) {
           // 只选择未下载的文件
           if (!_isUnavailable(item.hash!)) {
             _selectedFiles[item.hash!] = selected;
@@ -198,7 +201,8 @@ class _FileSelectionDialogState extends ConsumerState<FileSelectionDialog> {
 
     void countSelection(List<AudioFile> items) {
       for (final item in items) {
-        if ((item.type == 'file' || item.type == 'audio') && item.hash != null) {
+        if ((item.type == 'file' || item.type == 'audio') &&
+            item.hash != null) {
           // 排除已下载的文件
           if (!_isUnavailable(item.hash!)) {
             totalCount++;
@@ -269,98 +273,14 @@ class _FileSelectionDialogState extends ConsumerState<FileSelectionDialog> {
 
     setState(() => _isSubmitting = true);
 
-    final downloadService = DownloadService.instance;
-
-    // 获取封面URL
     final authState = ref.read(authProvider);
-    final host = authState.host ?? '';
-    final token = authState.token ?? '';
-    final coverUrl = widget.work.getCoverImageUrl(host, token: token);
-
-    // 保存作品元数据用于离线预览，包含完整文件树
-    final workJson = widget.work.toJson();
-    // 保留 children 字段用于离线文件浏览
-    final workMetadata = Map<String, dynamic>.from(workJson);
-    final children = workMetadata['children'];
-    final annotatedChildren = children is List
-        ? DownloadFilePathService.annotateFileTreeWithLocalPaths(
-            List<dynamic>.from(children),
-          )
-        : const <dynamic>[];
-    if (annotatedChildren.isNotEmpty) {
-      workMetadata['children'] = annotatedChildren;
-    }
-    final localPathsByHash = DownloadFilePathService.localRelativePathsByHash(
-      annotatedChildren,
-    );
-
     try {
-      for (final entry in selectedFilesWithPaths.entries) {
-        final file = entry.key;
-        final relativePath = entry.value;
-
-        // 构建完整的文件名（包含路径）
-        final fullFileName = relativePath.isEmpty
-            ? file.title
-            : '$relativePath/${file.title}';
-        final localFileName = file.hash != null
-            ? localPathsByHash[file.hash!]
-            : null;
-
-        // 处理下载 URL
-        String downloadUrl = file.mediaDownloadUrl ?? '';
-        if (downloadUrl.isNotEmpty) {
-          // 如果是相对路径，拼接 Host
-          if (downloadUrl.startsWith('/') && host.isNotEmpty) {
-            String normalizedHost = host;
-            if (!host.startsWith('http://') && !host.startsWith('https://')) {
-              if (host.contains('localhost') ||
-                  host.startsWith('127.0.0.1') ||
-                  host.startsWith('192.168.')) {
-                normalizedHost = 'http://$host';
-              } else {
-                normalizedHost = 'https://$host';
-              }
-            }
-            downloadUrl = '$normalizedHost$downloadUrl';
-          }
-
-          // 如果 URL 中没有 token 且 token 存在，追加 token
-          if (token.isNotEmpty && !downloadUrl.contains('token=')) {
-            if (downloadUrl.contains('?')) {
-              downloadUrl = '$downloadUrl&token=$token';
-            } else {
-              downloadUrl = '$downloadUrl?token=$token';
-            }
-          }
-        } else if (host.isNotEmpty && file.hash != null) {
-          // 如果没有 mediaDownloadUrl，尝试构造默认下载链接
-          String normalizedHost = host;
-          if (!host.startsWith('http://') && !host.startsWith('https://')) {
-            if (host.contains('localhost') ||
-                host.startsWith('127.0.0.1') ||
-                host.startsWith('192.168.')) {
-              normalizedHost = 'http://$host';
-            } else {
-              normalizedHost = 'https://$host';
-            }
-          }
-          downloadUrl =
-              '$normalizedHost/api/media/download/${file.hash}/${Uri.encodeComponent(file.title)}?token=$token';
-        }
-
-        await downloadService.addTask(
-          workId: widget.work.id,
-          workTitle: widget.work.title,
-          fileName: localFileName ?? fullFileName, // 使用包含路径的本地文件名
-          downloadUrl: downloadUrl,
-          hash: file.hash,
-          totalBytes: file.size,
-          workMetadata: workMetadata,
-          coverUrl: coverUrl,
-        );
-      }
-
+      await enqueueFiles(
+        widget.work,
+        selectedFilesWithPaths,
+        authState.host ?? '',
+        authState.token ?? '',
+      );
       if (mounted) {
         Navigator.of(context).pop();
         SnackBarUtil.showSuccess(
@@ -393,7 +313,9 @@ class _FileSelectionDialogState extends ConsumerState<FileSelectionDialog> {
           children: [
             BottomSheetHeader(
               leading: const Icon(Icons.download),
-              title: ref.watch(maskNamesProvider) ? widget.work.displayId : widget.work.title,
+              title: ref.watch(maskNamesProvider)
+                  ? widget.work.displayId
+                  : widget.work.title,
               subtitle: _isCheckingDownloads
                   ? null
                   : S
@@ -426,12 +348,9 @@ class _FileSelectionDialogState extends ConsumerState<FileSelectionDialog> {
                         ],
                       ),
                     )
-                  : _files == null ||
-                        _files.isEmpty
+                  : _files == null || _files.isEmpty
                   ? Center(child: Text(S.of(context).noDownloadableFiles))
-                  : ListView(
-                      children: _buildFileTree(_files, 0, ''),
-                    ),
+                  : ListView(children: _buildFileTree(_files, 0, '')),
             ),
             BottomSheetActionBar(
               secondaryLabel: S.of(context).cancel,
@@ -460,7 +379,9 @@ class _FileSelectionDialogState extends ConsumerState<FileSelectionDialog> {
           BottomSheetHeader(
             leading: const Icon(Icons.download),
             title: S.of(context).selectFilesToDownload,
-            subtitle:ref.watch(maskNamesProvider) ? widget.work.displayId : widget.work.title,
+            subtitle: ref.watch(maskNamesProvider)
+                ? widget.work.displayId
+                : widget.work.title,
           ),
 
           // Toolbar
@@ -721,5 +642,100 @@ class _FileSelectionDialogState extends ConsumerState<FileSelectionDialog> {
     }
 
     return widgets;
+  }
+}
+
+Future<void> enqueueFiles(
+  Work work,
+  Map<AudioFile, String> selectedFilesWithPaths,
+  String host,
+  String token,
+) async {
+  final downloadService = DownloadService.instance;
+
+  // 获取封面URL
+  final coverUrl = work.getCoverImageUrl(host, token: token);
+
+  // 保存作品元数据用于离线预览，包含完整文件树
+  final workJson = work.toJson();
+  // 保留 children 字段用于离线文件浏览
+  final workMetadata = Map<String, dynamic>.from(workJson);
+  final children = workMetadata['children'];
+  final annotatedChildren = children is List
+      ? DownloadFilePathService.annotateFileTreeWithLocalPaths(
+          List<dynamic>.from(children),
+        )
+      : const <dynamic>[];
+  if (annotatedChildren.isNotEmpty) {
+    workMetadata['children'] = annotatedChildren;
+  }
+  final localPathsByHash = DownloadFilePathService.localRelativePathsByHash(
+    annotatedChildren,
+  );
+
+  for (final entry in selectedFilesWithPaths.entries) {
+    final file = entry.key;
+    final relativePath = entry.value;
+
+    // 构建完整的文件名（包含路径）
+    final fullFileName = relativePath.isEmpty
+        ? file.title
+        : '$relativePath/${file.title}';
+    final localFileName = file.hash != null
+        ? localPathsByHash[file.hash!]
+        : null;
+
+    // 处理下载 URL
+    String downloadUrl = file.mediaDownloadUrl ?? '';
+    if (downloadUrl.isNotEmpty) {
+      // 如果是相对路径，拼接 Host
+      if (downloadUrl.startsWith('/') && host.isNotEmpty) {
+        String normalizedHost = host;
+        if (!host.startsWith('http://') && !host.startsWith('https://')) {
+          if (host.contains('localhost') ||
+              host.startsWith('127.0.0.1') ||
+              host.startsWith('192.168.')) {
+            normalizedHost = 'http://$host';
+          } else {
+            normalizedHost = 'https://$host';
+          }
+        }
+        downloadUrl = '$normalizedHost$downloadUrl';
+      }
+
+      // 如果 URL 中没有 token 且 token 存在，追加 token
+      if (token.isNotEmpty && !downloadUrl.contains('token=')) {
+        if (downloadUrl.contains('?')) {
+          downloadUrl = '$downloadUrl&token=$token';
+        } else {
+          downloadUrl = '$downloadUrl?token=$token';
+        }
+      }
+    } else if (host.isNotEmpty && file.hash != null) {
+      // 如果没有 mediaDownloadUrl，尝试构造默认下载链接
+      String normalizedHost = host;
+      if (!host.startsWith('http://') && !host.startsWith('https://')) {
+        if (host.contains('localhost') ||
+            host.startsWith('127.0.0.1') ||
+            host.startsWith('192.168.')) {
+          normalizedHost = 'http://$host';
+        } else {
+          normalizedHost = 'https://$host';
+        }
+      }
+      downloadUrl =
+          '$normalizedHost/api/media/download/${file.hash}/${Uri.encodeComponent(file.title)}?token=$token';
+    }
+
+    await downloadService.addTask(
+      workId: work.id,
+      workTitle: work.title,
+      fileName: localFileName ?? fullFileName, // 使用包含路径的本地文件名
+      downloadUrl: downloadUrl,
+      hash: file.hash,
+      totalBytes: file.size,
+      workMetadata: workMetadata,
+      coverUrl: coverUrl,
+    );
   }
 }

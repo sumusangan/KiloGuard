@@ -1,3 +1,4 @@
+import 'playback-monitor.dart';
 import '../models/work.dart';
 import '../screens/work_detail_screen.dart';
 import 'package:kiloguard/src/widgets/shield.dart';
@@ -291,6 +292,14 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer> {
                               mainAxisSize: MainAxisSize.min,
                               children: [
                                 IconButton(
+                                  tooltip: '音质切换 · 网络与缓冲',
+                                  icon: const Icon(Icons.network_check),
+                                  onPressed: () => showDialog<void>(
+                                    context: context,
+                                    builder: (_) => const PlaybackMonitor(),
+                                  ),
+                                ),
+                                IconButton(
                                   onPressed: () async {
                                     try {
                                       await ref
@@ -578,5 +587,4 @@ class _PlayerPageRoute<T> extends PageRoute<T>
       child: Opacity(opacity: opacity, child: child),
     );
   }
-
 }

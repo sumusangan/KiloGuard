@@ -1,4 +1,5 @@
 import 'dart:async';
+import '../services/audio-tools.dart';
 import 'dart:ffi';
 import 'dart:isolate';
 import 'package:ffi/ffi.dart';
@@ -177,10 +178,11 @@ class SoundGuard extends ChangeNotifier {
         silence();
       if (!muted && !set(h, 'mute', 'no')) silence();
     }
+    AudioTools.attach(h);
   }
 
   void detach(Player p) {
-    handles.remove(p);
+    AudioTools.detach(handles.remove(p));
     for (final sub in listeners.remove(p) ?? []) {
       sub.cancel();
     }

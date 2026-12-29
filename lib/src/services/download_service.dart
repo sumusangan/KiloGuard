@@ -36,8 +36,124 @@ class DownloadService {
   final LocalWorkMetadataService _localMetadataService =
       const LocalWorkMetadataService();
 
+  // 无校验标识的服务器不能安全拼接两次响应。短暂停时保留原流，
+  // 有排队任务需要名额时优先释放，长期暂停仍走原有的续传校验。
+  final _receiving = <String>{};
+  final _pausedStreams = <String, (Completer<void>, Timer)>{};
+
+  void _releaseStream(String id, {required bool cancel}) {
+    final held = _pausedStreams.remove(id);
+    if (held == null) return;
+    held.$2.cancel();
+    if (cancel) _cancelTokens[id]?.cancel();
+    held.$1.complete();
+  }
+
+  void _pauseStream(String id) {
+    final token = _cancelTokens[id];
+    if (token == null || token.isCancelled) return;
+    if (!_receiving.contains(id)) {
+      token.cancel();
+      return;
+    }
+    _pausedStreams[id] = (
+      Completer<void>(),
+      Timer(
+        const Duration(seconds: 45),
+        () => _releaseStream(id, cancel: true),
+      ),
+    );
+  }
+
+  bool _continueStream(DownloadTask task) {
+    if (!_pausedStreams.containsKey(task.id)) return false;
+    if (_playbackBusy ||
+        _activeDownloadCount > parallelism ||
+        (scheduled?.isAfter(DateTime.now()) ?? false)) {
+      _releaseStream(task.id, cancel: true);
+      return false;
+    }
+    _updateTask(
+      task.copyWith(status: DownloadStatus.downloading),
+      immediate: true,
+    );
+    _releaseStream(task.id, cancel: false);
+    return true;
+  }
+
   // 并发下载控制
-  static const int _maxConcurrentDownloads = 20;
+  int _maxConcurrentDownloads = 3;
+  int get parallelism => _maxConcurrentDownloads;
+  int speedLimit = 0;
+  bool autoResume = false;
+  DateTime? scheduled;
+  Timer? _alarm;
+  final _clock = Stopwatch()..start();
+  int _availableUs = 0;
+  bool _disposed = false;
+  bool _playbackBusy = false;
+  void playbackBusy(bool value) {
+    if (value == _playbackBusy) return;
+    _playbackBusy = value;
+    if (!_disposed) _tasksController.add(List.from(_tasks));
+    if (!value) unawaited(_processQueue());
+  }
+
+  // 只对正式下载的消费端施加背压，播放器和本地复制不计费。
+  Future<void> _pace(int bytes, CancelToken token) async {
+    final limit = _playbackBusy && (speedLimit == 0 || speedLimit > 256)
+        ? 256
+        : speedLimit;
+    if (limit <= 0) return;
+    final now = _clock.elapsedMicroseconds;
+    if (_availableUs < now) _availableUs = now;
+    _availableUs += (bytes * 1000000) ~/ (limit * 1024);
+    final deadline = _availableUs;
+    while (!token.isCancelled &&
+        !_disposed &&
+        deadline > _clock.elapsedMicroseconds &&
+        (speedLimit > 0 || _playbackBusy)) {
+      await Future<void>.delayed(
+        Duration(
+          microseconds: (deadline - _clock.elapsedMicroseconds).clamp(
+            1,
+            200000,
+          ),
+        ),
+      );
+    }
+  }
+
+  Future<void> configure({
+    required int concurrent,
+    required int kib,
+    required bool restore,
+    DateTime? start,
+  }) async {
+    _maxConcurrentDownloads = concurrent.clamp(1, 8);
+    speedLimit = kib.clamp(0, 102400);
+    _availableUs = 0;
+    autoResume = restore;
+    scheduled = start;
+    final prefs = await StorageService.getPrefs();
+    await prefs.setInt('transfer_parallel', parallelism);
+    await prefs.setInt('transfer_rate', speedLimit);
+    await prefs.setBool('transfer_restore', autoResume);
+    await prefs.setInt('transfer_start', start?.millisecondsSinceEpoch ?? 0);
+    _scheduleQueue();
+  }
+
+  void _scheduleQueue() {
+    _alarm?.cancel();
+    final wait = scheduled?.difference(DateTime.now());
+    if (wait != null && wait > Duration.zero) {
+      _alarm = Timer(wait, _scheduleQueue);
+    } else {
+      scheduled = null;
+      unawaited(_processQueue());
+    }
+  }
+
   int _activeDownloadCount = 0;
   bool _isProcessingQueue = false;
 
@@ -58,16 +174,31 @@ class DownloadService {
       .length;
 
   // 检查是否有任务正在下载
+  bool get yieldingToPlayback => _playbackBusy;
+
   bool get hasActiveDownloads => activeDownloadCount > 0;
 
   static const String _tasksKey = 'download_tasks';
 
   Future<void> initialize() async {
+    final prefs = await StorageService.getPrefs();
+    _maxConcurrentDownloads = (prefs.getInt('transfer_parallel') ?? 3).clamp(
+      1,
+      8,
+    );
+    speedLimit = (prefs.getInt('transfer_rate') ?? 0).clamp(0, 102400);
+    autoResume = prefs.getBool('transfer_restore') ?? false;
+    final stamp = prefs.getInt('transfer_start') ?? 0;
+    if (stamp > 0) scheduled = DateTime.fromMillisecondsSinceEpoch(stamp);
     await _loadTasks();
     // 恢复未完成的下载任务
     for (final task in _tasks) {
       if (task.status == DownloadStatus.downloading) {
-        _updateTask(task.copyWith(status: DownloadStatus.paused));
+        _updateTask(
+          task.copyWith(
+            status: autoResume ? DownloadStatus.pending : DownloadStatus.paused,
+          ),
+        );
       }
     }
     // 启动时从硬盘完全同步任务（静默执行）
@@ -78,6 +209,7 @@ class DownloadService {
       _log.error('启动时同步失败: $e', tag: 'Download');
       // 同步失败则保持当前状态，等待用户手动刷新
     }
+    _scheduleQueue();
   }
 
   Future<Directory> _getDownloadDirectory() async {
@@ -618,7 +750,11 @@ class DownloadService {
 
   /// 处理下载队列：确保活跃下载数不超过上限
   Future<void> _processQueue() async {
-    if (_isProcessingQueue) return;
+    if (_disposed ||
+        _isProcessingQueue ||
+        _playbackBusy ||
+        (scheduled?.isAfter(DateTime.now()) ?? false))
+      return;
     _isProcessingQueue = true;
     try {
       // 获取所有等待中的任务
@@ -634,7 +770,12 @@ class DownloadService {
       }
 
       for (final task in pendingTasks) {
-        if (_activeDownloadCount >= _maxConcurrentDownloads) break;
+        if (_activeDownloadCount >= _maxConcurrentDownloads) {
+          if (_pausedStreams.isNotEmpty) {
+            _releaseStream(_pausedStreams.keys.first, cancel: true);
+          }
+          break;
+        }
         if (_runningDownloads.containsKey(task.id)) continue;
         _activeDownloadCount++;
         final download = _startDownload(task);
@@ -754,6 +895,8 @@ class DownloadService {
     try {
       // 先检查缓存中是否已有此文件
       if (task.hash != null && task.hash!.isNotEmpty) {
+        await CacheService.waitForAudioWriter(task.hash!, cancelToken);
+        if (cancelToken.isCancelled) return;
         final fileType = task.fileName.split('.').last.toLowerCase();
         final cachedPath =
             await CacheService.getCachedAudioFile(task.hash!) ??
@@ -815,6 +958,13 @@ class DownloadService {
       try {
         await session.download(
           StorageService.serverCookieHeaders,
+          pace: (bytes) async {
+            _receiving.add(task.id);
+            await _pace(bytes, cancelToken);
+            while (_pausedStreams.containsKey(task.id)) {
+              await _pausedStreams[task.id]!.$1.future;
+            }
+          },
           progress: (received, total) {
             if (clock.elapsedMilliseconds - lastUpdate < 500 &&
                 received != total) {
@@ -836,6 +986,8 @@ class DownloadService {
           },
         );
       } finally {
+        _receiving.remove(task.id);
+        _releaseStream(task.id, cancel: false);
         await session.close();
       }
       if (cancelToken.isCancelled) return;
@@ -916,10 +1068,8 @@ class DownloadService {
     // Mark pending tasks as paused as well, otherwise the queue can start
     // them after the user has requested a pause.
     _updateTask(task.copyWith(status: DownloadStatus.paused), immediate: true);
-    final token = _cancelTokens[taskId];
-    if (token != null) {
-      token.cancel();
-    }
+    _pauseStream(taskId);
+    unawaited(_processQueue());
   }
 
   Future<void> pauseTasks(Iterable<String> taskIds) async {
@@ -932,11 +1082,13 @@ class DownloadService {
       }
 
       _updateTask(task.copyWith(status: DownloadStatus.paused));
-      _cancelTokens[task.id]?.cancel();
+      _pauseStream(task.id);
       changed = true;
     }
 
     if (changed) {
+      // 先将整批任务置为暂停，避免为同批待暂停任务提前断开连接。
+      unawaited(_processQueue());
       _saveTimer?.cancel();
       _saveTimer = null;
       _needsSave = false;
@@ -955,6 +1107,7 @@ class DownloadService {
       return;
     }
 
+    if (_continueStream(initialTask)) return;
     await _waitForRunningDownload(taskId);
     final task = _tasks.cast<DownloadTask?>().firstWhere(
       (candidate) => candidate?.id == taskId,
@@ -982,6 +1135,11 @@ class DownloadService {
         )
         .map((task) => task.id)
         .toSet();
+    for (final task in _tasks.toList()) {
+      if (resumableIds.contains(task.id) && _continueStream(task)) {
+        resumableIds.remove(task.id);
+      }
+    }
     await Future.wait(resumableIds.map(_waitForRunningDownload));
     var changed = false;
     for (final task in _tasks.where((task) => ids.contains(task.id)).toList()) {
@@ -1009,6 +1167,7 @@ class DownloadService {
 
     // 先停止调度，等待写入句柄释放，不能按任务数推断目录为空。
     await pauseTask(taskId);
+    _releaseStream(taskId, cancel: true);
     await _waitForRunningDownload(taskId);
     final workDir =
         task.status == DownloadStatus.completed && task.downloadUrl.isEmpty
@@ -1838,6 +1997,11 @@ class DownloadService {
   void dispose() {
     _saveTimer?.cancel();
     _saveTimer = null;
+    _disposed = true;
+    _alarm?.cancel();
+    for (final id in _pausedStreams.keys.toList()) {
+      _releaseStream(id, cancel: true);
+    }
     _tasksController.close();
     for (final token in _cancelTokens.values) {
       token.cancel();

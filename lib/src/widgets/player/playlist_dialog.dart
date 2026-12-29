@@ -12,6 +12,7 @@ import '../../providers/settings_provider.dart';
 import '../../utils/l10n_extensions.dart';
 import '../../utils/local_file_url.dart';
 import '../privacy_blur_cover.dart';
+import '../listening-progress.dart';
 import '../../../l10n/app_localizations.dart';
 
 /// 播放列表对话框
@@ -280,6 +281,7 @@ class PlaylistDialog extends ConsumerWidget {
                                                 ),
                                             ],
                                           ),
+                                          ListeningProgress(track),
                                           if (!ref.watch(hideCoversProvider) && track.artist != null)
                                             Padding(
                                               padding:

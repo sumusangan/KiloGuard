@@ -22,6 +22,7 @@ class CacheService {
   static final _log = LogService.instance;
   static final Map<String, _AudioCacheDownload> _audioCacheDownloads = {};
 
+  static bool get preloading => _audioCacheDownloads.isNotEmpty;
   static void cancelPreloads({String? keepHash}) {
     final keep = keepHash == null ? null : _safeAudioHash(keepHash);
     for (final entry in _audioCacheDownloads.entries) {
@@ -40,6 +41,39 @@ class CacheService {
     r'^work_(detail|tracks)_v2_[a-f0-9]{24}_(\d+)$',
   );
   static late _CoverCache _covers;
+  static const _pinKey = 'pinned_audio_works';
+  static Set<int> _pins = {};
+  static bool pinned(int? id) => id != null && _pins.contains(id);
+  static final _pinnedKeys = <String, int>{};
+  static int? _audioWork(String name) =>
+      _pinnedKeys[name.split('.').first] ??
+      int.tryParse(name.replaceFirst('smooth-', '').split('_').first);
+  static Future<void> pin(int id, bool value) async {
+    final prefs = await StorageService.getPrefs();
+    final next = {..._pins};
+    if (value) {
+      next.add(id);
+    } else {
+      next.remove(id);
+    }
+    if (!await prefs.setStringList(
+      _pinKey,
+      next.map((v) => v.toString()).toList(),
+    )) {
+      throw const FileSystemException('未能保存缓存保护设置');
+    }
+    _pins = next;
+    if (value) {
+      final index = await _workIndex();
+      _pinnedKeys.addAll(
+        Map.fromEntries(index.entries.where((e) => e.value == id)),
+      );
+    } else {
+      _pinnedKeys.removeWhere((_, v) => v == id);
+    }
+    await prefs.setString('pin_audio_index', jsonEncode(_pinnedKeys));
+  }
+
   static int days = 30;
   static int limit = defaultCacheSizeLimitMB;
   static String? nextRoot;
@@ -54,6 +88,25 @@ class CacheService {
 
   static Future<void> initialize({Directory? base}) async {
     final prefs = await StorageService.getPrefs();
+    _pins = (prefs.getStringList(_pinKey) ?? [])
+        .map(int.tryParse)
+        .whereType<int>()
+        .toSet();
+    _pinnedKeys.clear();
+    final rawIndex = prefs.getString('pin_audio_index');
+    if (rawIndex != null) {
+      try {
+        final index = jsonDecode(rawIndex);
+        if (index is Map<String, dynamic>) {
+          for (final entry in index.entries) {
+            if (entry.value is int && pinned(entry.value))
+              _pinnedKeys[entry.key] = entry.value;
+          }
+        }
+      } on FormatException {
+        _log.warning('缓存保护索引损坏，按作品编号继续保护');
+      }
+    }
     _defaultRoot = base ?? await getApplicationCacheDirectory();
     root = _defaultRoot;
     final storedPath = prefs.get('cache_root_v1');
@@ -204,7 +257,9 @@ class CacheService {
     final stat = await file.stat();
     if (stat.size <= 0 ||
         (expected != null && stat.size != expected) ||
-        _expired(stat.modified)) {
+        (_expired(stat.modified) &&
+            !(file.path.endsWith('.audio') &&
+                pinned(_audioWork(p.basename(file.path)))))) {
       return false;
     }
     try {
@@ -567,6 +622,18 @@ class CacheService {
   /// Waits briefly for a preload of [hash] to finish. If it is still active,
   /// cancels it and waits for the transfer to release the shared `.audio.part` file
   /// before streaming playback starts using that file.
+  static Future<void> waitForAudioWriter(
+    String hash,
+    CancelToken cancel,
+  ) async {
+    final file = await _audioTempFile(hash);
+    while (!cancel.isCancelled &&
+        (AudioStreamSession.busy(file) ||
+            _audioCacheDownloads.containsKey(_safeAudioHash(hash)))) {
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+    }
+  }
+
   static Future<String?> settleAudioCacheDownload(
     String hash, {
     Duration timeout = const Duration(milliseconds: 300),
@@ -809,7 +876,8 @@ class CacheService {
             ? int.tryParse(obj?.key.split('_').last ?? '')
             : folder == 'kikoeru_cache'
             ? int.tryParse(name.split('_').first)
-            : groups[name.split('.').first];
+            : groups[name.split('.').first] ??
+                  (folder == 'kikoeru_audio_cache' ? _audioWork(name) : null);
         if (name.endsWith('.audio.size') ||
             name.endsWith('.resume.downloading')) {
           final parent = File(
@@ -846,7 +914,10 @@ class CacheService {
         }
       }
       if (node is Map) {
-        if (node['hash'] is String) result[_safeAudioHash(node['hash'])] = id;
+        if (node['hash'] is String) {
+          result[_safeAudioHash(node['hash'])] = id;
+          result[_safeAudioHash('smooth-${node['hash']}')] = id;
+        }
         if (node['children'] is List) visit(node['children'], id);
       }
     }
@@ -914,13 +985,18 @@ class CacheService {
       await Future.wait(_pageWrites.values.toList());
     }
     if (all || category == '未完成音频') cancelPreloads();
-    final entries = await inventory(byWork: workId != null);
+    final entries = await inventory(byWork: workId != null || _pins.isNotEmpty);
     final prefs = await StorageService.getPrefs();
     var used = bytes(entries);
     final now = DateTime.now();
     var skipped = 0;
     final retained = <CacheEntry>[];
     Future<void> drop(CacheEntry e) async {
+      if (!manual &&
+          pinned(e.workId) &&
+          (e.kind == '完整音频' || e.kind == '未完成音频')) {
+        return;
+      }
       final file = e.file;
       try {
         if (file == null) {

@@ -15,6 +15,7 @@ class CachePanel extends StatefulWidget {
 class _CachePanelState extends State<CachePanel> {
   final _limit = TextEditingController(text: CacheService.limit.toString());
   int _days = CacheService.days;
+  String _sort = '占用空间';
   List<CacheEntry> _entries = [];
   bool _busy = false;
   String? _message;
@@ -123,8 +124,22 @@ class _CachePanelState extends State<CachePanel> {
       final id = item.workId;
       if (id != null) groups[id] = (groups[id] ?? 0) + item.size;
     }
+    final recent = <int, DateTime>{};
+    final audio = <int>{};
+    for (final e in _entries) {
+      final id = e.workId;
+      if (id == null) continue;
+      recent[id] = e.time;
+      if (e.kind == '完整音频' || e.kind == '未完成音频') audio.add(id);
+    }
     final sorted = groups.entries.toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
+      ..sort(
+        (a, b) => switch (_sort) {
+          '最近使用' => recent[b.key]!.compareTo(recent[a.key]!),
+          '作品编号' => a.key.compareTo(b.key),
+          _ => b.value.compareTo(a.value),
+        },
+      );
     final next = CacheService.nextRoot ?? CacheService.defaultPath;
     const fmt = CacheService.formatBytes;
     return Scaffold(
@@ -177,7 +192,7 @@ class _CachePanelState extends State<CachePanel> {
                                 '超限时优先清理最久未用的文件，目标为上限的 85%。正式下载和翻译结果单独管理。',
                               ),
                               if (total > max)
-                                const Text('当前仍超出限额，使用中的文件将在释放后重新检查。'),
+                                const Text('已超限，受保护的音频不会自动清理，使用中的文件将在释放后重新检查。'),
                             ],
                           ),
                         ),
@@ -194,8 +209,21 @@ class _CachePanelState extends State<CachePanel> {
                             final items = _entries.where((e) => e.kind == kind);
                             return ListTile(
                               title: Text(kind),
-                              subtitle: Text(
-                                '${items.length} 项 · ${fmt(CacheService.bytes(items))}',
+                              subtitle: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    '${items.length} 项 · ${fmt(CacheService.bytes(items))} · ${total == 0 ? 0 : (100 * CacheService.bytes(items) / total).toStringAsFixed(1)}%',
+                                  ),
+                                  const SizedBox(height: 5),
+                                  LinearProgressIndicator(
+                                    value: total == 0
+                                        ? 0
+                                        : CacheService.bytes(items) / total,
+                                    minHeight: 5,
+                                    borderRadius: BorderRadius.circular(3),
+                                  ),
+                                ],
                               ),
                               trailing: IconButton(
                                 tooltip: '清除$kind',
@@ -210,12 +238,55 @@ class _CachePanelState extends State<CachePanel> {
                       if (sorted.isNotEmpty)
                         ExpansionTile(
                           title: const Text('按作品清理'),
-                          subtitle: const Text('仅显示可由本地索引识别的作品，按占用从大到小排列'),
+                          subtitle: const Text('锁定后保留本作品音频，手动清除仍有效'),
                           children: [
+                            Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                              ),
+                              child: DropdownButtonFormField<String>(
+                                initialValue: _sort,
+                                decoration: const InputDecoration(
+                                  labelText: '排序方式',
+                                ),
+                                items: [
+                                  for (final option in ['占用空间', '最近使用', '作品编号'])
+                                    DropdownMenuItem(
+                                      value: option,
+                                      child: Text(option),
+                                    ),
+                                ],
+                                onChanged: (v) => setState(() => _sort = v!),
+                              ),
+                            ),
                             for (final item in sorted)
                               ListTile(
                                 title: Text(formatRJCode(item.key)),
-                                subtitle: Text(fmt(item.value)),
+                                subtitle: Text(
+                                  '${fmt(item.value)} · ${recent[item.key]!.toLocal().toString().substring(0, 16)}',
+                                ),
+                                leading: audio.contains(item.key)
+                                    ? IconButton(
+                                        tooltip: CacheService.pinned(item.key)
+                                            ? '取消音频保护'
+                                            : '保护音频不被自动清理',
+                                        icon: Icon(
+                                          CacheService.pinned(item.key)
+                                              ? Icons.lock
+                                              : Icons.lock_open,
+                                        ),
+                                        onPressed: () => _run(() async {
+                                          final value = !CacheService.pinned(
+                                            item.key,
+                                          );
+                                          await CacheService.pin(
+                                            item.key,
+                                            value,
+                                          );
+                                          return value ? '已保护本作品音频' : '已取消音频保护';
+                                        }),
+                                      )
+                                    : null,
                                 trailing: IconButton(
                                   tooltip: '清除该作品缓存',
                                   onPressed: () => _clear(

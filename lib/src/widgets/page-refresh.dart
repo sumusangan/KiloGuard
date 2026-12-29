@@ -36,6 +36,7 @@ class _PageRefreshButtonState extends State<PageRefreshButton> {
 
   KeyEventResult _handleKey(KeyEvent event) {
     if (event is! KeyDownEvent ||
+        !TickerMode.getValuesNotifier(context).value.enabled ||
         !const SingleActivator(
           LogicalKeyboardKey.f5,
         ).accepts(event, HardwareKeyboard.instance) ||

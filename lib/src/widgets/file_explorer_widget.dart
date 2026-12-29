@@ -26,6 +26,7 @@ import '../services/file_name_translation_service.dart';
 import '../services/file_name_translation_controller.dart';
 import '../services/file_explorer_tap_resolver.dart';
 import '../utils/file_icon_utils.dart';
+import 'listening-progress.dart';
 import '../utils/file_tree_utils.dart';
 import '../utils/snackbar_util.dart';
 import '../utils/string_utils.dart';
@@ -654,6 +655,9 @@ class _FileExplorerWidgetState extends ConsumerState<FileExplorerWidget> {
 
   Widget? _buildFileMetadata(BuildContext context, FileTreeEntry entry) {
     final item = entry.item;
+    if (!entry.isFolder && FileIconUtils.isAudioFile(item)) {
+      return ListeningProgress.file(item, widget.work.id);
+    }
     final duration = FileTreeUtils.property(item, 'duration');
     if (duration == null) return null;
 

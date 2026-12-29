@@ -148,7 +148,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
           );
         } else {
           // Normal login - go to main screen
-          Navigator.of(context).pushAndRemoveUntil(
+          Navigator.of(context, rootNavigator: true).pushAndRemoveUntil(
             MaterialPageRoute(builder: (context) => const MainScreen()),
             (route) => false, // Remove all previous routes
           );
@@ -232,7 +232,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
           SnackBarUtil.showSuccess(context, S.of(context).guestAccountAdded);
         } else {
           // Normal login - go to main screen
-          Navigator.of(context).pushAndRemoveUntil(
+          Navigator.of(context, rootNavigator: true).pushAndRemoveUntil(
             MaterialPageRoute(builder: (context) => const MainScreen()),
             (route) => false,
           );

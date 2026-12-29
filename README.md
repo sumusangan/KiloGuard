@@ -2,9 +2,10 @@
   <img src="assets/icons/app_icon_login.png" alt="KiloGuard 图标" width="96" />
   <h1>KiloGuard</h1>
   <p>面向 Windows 的 Kikoeru 音频客户端</p>
-  <p>在线聆听 · 缓存与下载 · 安全模式 · 多种界面风格</p>
+  <p>在线与本地播放 · 多标签浏览 · 片段收藏 · 安全模式</p>
   <p>
-    <a href="https://github.com/sumusangan/KiloGuard/releases">下载发布版</a> ·
+    <a href="https://github.com/sumusangan/KiloGuard/releases/download/v1.3.1/kiloguard-1.3.1-online-setup.exe">下载 v1.3.1 安装器</a> ·
+    <a href="#安装">ZIP 与安装说明</a> ·
     <a href="#快速开始">快速开始</a> ·
     <a href="#从源码构建">源码构建</a> ·
     <a href="https://github.com/sumusangan/KiloGuard/issues">反馈问题</a>
@@ -27,32 +28,35 @@ KiloGuard 是基于 [KikoFlu v3.8.2](https://github.com/pa-jesusf/KikoFlu/tree/v
 | 声音保护 | 绑定输出设备、手动静音，以及可配置的 Windows 全局静音快捷键 |
 | 外观与翻译 | 浅色、深色、跟随系统及多种界面风格；页面可显示原文、译文或双语 |
 
+## v1.3.1 使用提示
+
+- **本地音频库**可添加音频目录，使用本地全文搜索定位曲目。
+- **多标签浏览**可同时打开多个页面。切换标签时，当前播放队列保持不变。
+- **悬浮迷你播放器**可在主窗口之外控制播放，外观跟随客户端主题。
+- **逐轨记忆**会分别保存不同音轨的收听位置。切回之前听过的音轨时，可以接着上次的位置播放。
+
+## 播放工具
+
+点击底部进度条右侧或完整播放器顶部的声波图标。波形在本地文件或完整缓存就绪后由 mpv 在后台生成，不额外下载音频。生成前也可以拖动进度条定位。
+
+- 在「波形与片段」中拖到起点，点「标记 A」，再定位到终点并点「标记 B」。选择「循环播放」或「收藏片段」。再次打开同一音轨即可查看收藏，点击收藏可循环播放。切歌或跳出片段会退出循环。
+- 在「均衡器」中选择预设，或调节七个频段。松开滑块后保存设置，选择「原声」关闭均衡器。
+
 ## 安装
 
-### 下载客户端
+**Windows x64 用户推荐下载 [在线安装器](https://github.com/sumusangan/KiloGuard/releases/download/v1.3.1/kiloguard-1.3.1-online-setup.exe)**（约 2.5 MiB）。双击后，安装器会从本仓库下载 v1.3.1 客户端并核对 SHA-256。默认安装到当前用户的 `%LOCALAPPDATA%\Programs\KiloGuard`。升级前请先退出旧版。
 
-前往 [GitHub Releases](https://github.com/sumusangan/KiloGuard/releases)，选择对应版本的 Windows x64 压缩包。
+如果安装器无法联网，可[直接下载客户端 ZIP](https://github.com/sumusangan/KiloGuard/releases/download/v1.3.1/kiloguard-1.3.1-windows-x64.zip)（约 17.8 MiB）。完整解压到可写目录，保留 DLL 和 `data` 文件夹，再运行 `KiloGuard.exe`。两种方式首次播放都需要准备音频组件。
 
-以 `1.0.1` 为例，发布附件包括：
-
-| 文件 | 用途 |
-|---|---|
-| `kiloguard-1.0.1-windows-x64.zip` | Windows x64 客户端，普通用户下载此文件 |
-| `sha256.txt` | 下载文件的 SHA-256 校验值 |
-| `kiloguard-1.0.1-source.zip` | 对应版本的项目源码和构建说明 |
-| `kiloguard-1.0.1-dependency-sources.zip` | 第三方依赖源码与许可材料 |
-
-1. 将客户端 ZIP **完整解压**到有写入权限的独立目录。
-2. 运行 `KiloGuard.exe`。保留同目录的 DLL 和 `data` 文件夹，不要只复制 EXE，也不要从压缩软件中直接运行。
-3. 首次启动时，按提示准备音频组件。
-
-如果系统提示缺少 `VCRUNTIME` 或 `MSVCP` 等运行库，可安装[微软 Visual C++ x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)后重试。
-
-如需核对下载文件，在 PowerShell 中运行以下命令，并将结果与同版本 `sha256.txt` 比较：
+安装器未做代码签名。可在下载目录打开 PowerShell，运行以下命令，将结果与 [sha256.txt](https://github.com/sumusangan/KiloGuard/releases/download/v1.3.1/sha256.txt) 中对应文件的值比较。
 
 ```powershell
-Get-FileHash .\kiloguard-1.0.1-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\kiloguard-1.3.1-online-setup.exe -Algorithm SHA256
 ```
+
+[完整发布页](https://github.com/sumusangan/KiloGuard/releases/tag/v1.3.1) 另提供[项目源码](https://github.com/sumusangan/KiloGuard/releases/download/v1.3.1/kiloguard-1.3.1-source.zip)和[第三方依赖源码与许可材料](https://github.com/sumusangan/KiloGuard/releases/download/v1.3.1/kiloguard-1.3.1-dependency-sources.zip)。
+
+如果系统提示缺少 `VCRUNTIME` 或 `MSVCP` 等运行库，可安装[微软 Visual C++ x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)后重试。
 
 ### 准备音频组件
 
@@ -135,6 +139,7 @@ http://127.0.0.1:7890
 
 | 操作 | 方法 |
 |---|---|
+| 新建、切换、关闭浏览标签 | Ctrl + T、Ctrl + Tab、Ctrl + W |
 | 刷新当前页面 | 按 F5，或点击页面刷新按钮 |
 | 返回正在播放的作品 | 点击播放条中的作品信息 |
 | 查看完整播放器 | 展开底部播放条 |
@@ -210,6 +215,5 @@ flutter build windows --release --dart-define=KILOGUARD_REPOSITORY=owner/repo
 本项目按 [GNU GPL 第 3 版](LICENSE)发布。项目来源、署名及修改说明见 [NOTICE](NOTICE)，第三方组件及独立音频组件的许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 和 [COPYING.LESSER](COPYING.LESSER)。再分发时请保留相应声明，并提供匹配的源码材料。
 
 感谢 [KikoFlu](https://github.com/pa-jesusf/KikoFlu/tree/v3.8.2)、[Flutter](https://github.com/flutter/flutter)、[mpv](https://github.com/mpv-player/mpv) 及所有相关开源项目和贡献者。
-感谢 LINUX DO 社区为开源项目提供交流与分享的空间。 [LINUX DO](https://linux.do/)
 
 连接第三方服务时，请遵守所选服务的使用规则，并仅访问或下载有权使用的内容。

@@ -2390,7 +2390,8 @@ class NativePlayer extends PlatformPlayer {
         'dscale': 'bilinear',
         'dither': 'no',
         'cache': 'yes',
-        'cache-on-disk': 'yes',
+        // KiloGuard 已持久化原始音频，解复用后的数据只在内存中预读。
+        'cache-on-disk': 'no',
         'hr-seek': 'yes',
         'hr-seek-framedrop': 'no',
         'correct-downscaling': 'no',

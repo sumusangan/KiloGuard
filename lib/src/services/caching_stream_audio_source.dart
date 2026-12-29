@@ -18,9 +18,11 @@ class CachingStreamAudioSource extends StreamAudioSource {
   CachingStreamAudioSource({
     required this._uri,
     required this._hash,
+    this.mediaDuration,
     this.originalUri,
     this.originalHash,
   });
+  final Duration? mediaDuration;
   final Uri? originalUri;
   final String? originalHash;
 
@@ -56,6 +58,7 @@ class CachingStreamAudioSource extends StreamAudioSource {
   Uri get uri => _uri;
   String get hash => _hash;
   AudioStreamSession? _session;
+  AudioStreamSession? get networkSession=>_session;
   bool _disposed = false;
   ({MediaResponse data, PlaybackBuffer buffer})? _head;
 
@@ -63,6 +66,12 @@ class CachingStreamAudioSource extends StreamAudioSource {
 
   // 仅本机持随机路径的播放器能读取本曲。addStream 会在套接字写满时暂停
   // 读取，已下载而未消费的部分由磁盘缓存承担。
+  // 先取回可复用的文件头，换源时播放器会重新挂接同一个下载会话。
+  Future<void> prime() async {
+    final data = await _raw(0);
+    await data.stream.first;
+  }
+
   Future<Uri> openPlayerUri() async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     if (_disposed || _endpoint != null) {
@@ -424,6 +433,7 @@ class CachingStreamAudioSource extends StreamAudioSource {
         }
       },
       (error) => LogService.instance.captureOutput('[音频] 缓存写入失败：$error'),
+      mediaDuration: mediaDuration,
       proxyFor: ProxyConfig.findProxyFor,
       poolScope: _scope(ProxyConfig.findProxyFor(uri)),
     );

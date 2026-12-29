@@ -308,7 +308,7 @@ class MediaKitPlayer extends AudioPlayerPlatform {
         await setProperty(_player, 'demuxer-lavf-analyzeduration',
             localStream ? '0.25' : '0');
         await setProperty(_player, 'demuxer-lavf-probesize',
-            localStream ? '98304' : '0');
+            localStream ? '98304' : '5000000');
         if (localStream) await setProperty(_player, 'cache-secs', '120');
         _streamProbe = localStream;
       }

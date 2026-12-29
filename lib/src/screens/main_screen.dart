@@ -1,4 +1,5 @@
 import '../widgets/page-translation.dart';
+import '../widgets/browser-tabs.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:real_liquid_glass/real_liquid_glass.dart';
@@ -18,14 +19,20 @@ import 'my_screen.dart';
 import 'settings_screen.dart';
 import '../providers/settings_provider.dart';
 
-class MainScreen extends ConsumerStatefulWidget {
+class MainScreen extends StatelessWidget {
   const MainScreen({super.key});
-
   @override
-  ConsumerState<MainScreen> createState() => _MainScreenState();
+  Widget build(BuildContext context) => BrowserTabs(home: (_) => const _BrowsePage());
 }
 
-class _MainScreenState extends ConsumerState<MainScreen> {
+class _BrowsePage extends ConsumerStatefulWidget {
+  const _BrowsePage();
+
+  @override
+  ConsumerState<_BrowsePage> createState() => _MainScreenState();
+}
+
+class _MainScreenState extends ConsumerState<_BrowsePage> {
   int _currentIndex = 0;
   // 首次访问才挂载，避免后台标签页在启动时争用网络。已访问的页面保留滚动位置。
   final _visited = <int>{0};

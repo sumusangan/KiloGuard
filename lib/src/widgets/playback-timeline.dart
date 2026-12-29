@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'audio-panel.dart';
 import '../utils/string_utils.dart';
 
 /// 时间与滑块共用同一进度，拖动结束后才提交跳转。
@@ -78,6 +79,7 @@ class _TimelineState extends State<PlaybackTimeline> {
             ),
             stamp(known ? formatDuration(widget.duration!) : '--:--'),
             const SizedBox(width: 6),
+            const AudioToolButton(),
             IconButton(
               tooltip: '展开完整播放器',
               icon: const Icon(Icons.keyboard_arrow_up),

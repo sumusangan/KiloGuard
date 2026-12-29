@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'audio-tools.dart';
 import 'dart:io';
 import 'package:just_audio/just_audio.dart';
 import 'package:audio_service/audio_service.dart';
@@ -8,6 +9,9 @@ import 'package:smtc_windows/smtc_windows.dart';
 import '../models/audio_track.dart';
 import '../models/audio_gain_settings.dart';
 import 'cache_service.dart';
+import 'audio_stream_session.dart';
+import 'download_service.dart';
+import '../models/download_task.dart';
 import 'caching_stream_audio_source.dart';
 import 'log_service.dart';
 import 'playback_history_service.dart';
@@ -20,6 +24,109 @@ final _log = LogService.instance;
 class AudioPlayerService {
   CachingStreamAudioSource? _streamSource;
   int _loadGeneration = 0;
+  bool _direct = false;
+  bool _changingQuality = false;
+
+  bool get canChangeQuality {
+    final track = currentTrack;
+    return track != null && track.hash?.isNotEmpty == true && track.smoothUri != null;
+  }
+
+  bool get smoothPlaying => canChangeQuality &&
+      (_streamSource?.hash ?? CacheService.playingHash) == currentTrack!.smoothHash;
+
+  // 准备目标音源期间继续播放，提交前再次确认用户没有切歌。
+  Future<bool> changeQuality(bool smooth) async {
+    if (!canChangeQuality || _changingQuality || _isSwitchingTrack) return false;
+    final track = currentTrack!;
+    final old = smoothPlaying;
+    if (old == smooth) return true;
+    final generation = _loadGeneration;
+    final hash = smooth ? track.smoothHash : track.hash!;
+    _changingQuality = true;
+    CachingStreamAudioSource? prepared;
+    try {
+      if (await CacheService.settleAudioCacheDownload(hash) == null) {
+        if (generation != _loadGeneration) return false;
+        prepared = CachingStreamAudioSource(
+          uri: smooth ? track.smoothUri! : Uri.parse(track.url),
+          hash:hash, mediaDuration:track.duration,
+        );
+        await prepared.prime().timeout(const Duration(seconds: 12));
+      }
+      if (generation != _loadGeneration || _sessionCompleted || currentTrack != track) return false;
+      final resume = position;
+      final wasPlaying = playing;
+      final loop = AudioTools.loop.value;
+      var expected = generation + 1;
+      bool switched = true;
+      try {
+        if (!await _loadTrack(track, emitCurrentTrack:false, resumeAt:resume,
+             forceSmooth:smooth, prepared:prepared)) return false;
+        switched = smoothPlaying == smooth;
+      } on Exception {
+        if (_loadGeneration != expected) return false;
+        switched = false;
+        expected++;
+        if (!await _loadTrack(track, emitCurrentTrack:false, resumeAt:resume, forceSmooth:old)) return false;
+      }
+      if (_loadGeneration != expected) return false;
+      if (loop != null) AudioTools.setLoop(loop);
+      if (wasPlaying) await play();
+      return switched;
+    } finally {
+      _changingQuality = false;
+      if (prepared != null && !identical(prepared, _streamSource)) {
+        await prepared.disposeStream();
+      }
+    }
+  }
+
+  AudioStreamSession? get networkSession => _streamSource?.networkSession;
+  double get playbackRate => _player.speed;
+  Duration get bufferAhead {
+    final ahead = _player.bufferedPosition - position;
+    return ahead.isNegative ? Duration.zero : ahead;
+  }
+
+  String get playbackSource => currentTrack == null
+      ? '没有播放任务'
+      : _isSwitchingTrack
+      ? '切换音轨中'
+      : _direct
+      ? '远程直连 · 无缓存统计'
+      : _streamSource == null
+      ? '本地文件或缓存'
+      : networkSession?.completed == true
+      ? '已完整缓存'
+      : '网络流式播放';
+  bool get smartPreload => StorageService.getBool('smart_preload') ?? true;
+  int get preloadCount => StorageService.getInt('preload_count') ?? 1;
+  DateTime? _retryAfter;
+  int _preloadVersion = 0;
+  String _status = '等待播放条件';
+  String get preloadStatus => _preloadThreshold == null
+      ? '已关闭'
+      : !hasNext
+      ? '没有下一首'
+      : _status;
+  void _resetPreload() {
+    ++_preloadVersion;
+    _prefetchedNextHash = null;
+    _retryAfter = null;
+    _status = '等待播放条件';
+    CacheService.cancelPreloads();
+  }
+
+  Future<void> setSmartPreload(bool value) async {
+    await StorageService.setBool('smart_preload', value);
+    _resetPreload();
+  }
+
+  Future<void> setPreloadCount(int value) async {
+    await StorageService.setInt('preload_count', value);
+    _resetPreload();
+  }
 
   Future<void> _releaseStream() async {
     final source = _streamSource;
@@ -55,6 +162,37 @@ class AudioPlayerService {
   bool _sessionCompleted = false;
   bool _handlingTrackCompletion = false;
   String? _sessionOwnerKey;
+
+  // 队列可能已经换成下一首，始终按实际加载成功的音轨保存旧位置。
+  String? _loadedPositionKey;
+
+  static String positionKeyFor(AudioTrack track, [String? account]) {
+    final owner = account ?? _currentSessionOwnerKey() ?? StorageService.getString('server_host');
+    return 'resume_v1_${CacheService.scope(owner, trackKey(track))}';
+  }
+
+  // 正数是原有的毫秒位置，-1 表示自然播完，未听过的曲目不写入。
+  static Future<void> _writeProgress(String key, int value) async {
+    final old = StorageService.getSetting<int>(key);
+    if (old == value || (old == null && value == 0)) return;
+    if (value == 0) {
+      await StorageService.removeSetting(key);
+    } else {
+      await StorageService.setSetting(key, value);
+    }
+  }
+
+  void _leaveTrack({bool completed = false}) {
+    final key = _loadedPositionKey;
+    _loadedPositionKey = null;
+    if (key == null) return;
+    final ms = _player.position.inMilliseconds;
+    final finished = completed ||
+        _player.processingState == ProcessingState.completed;
+    unawaited(
+      _enqueueSessionWrite(() => _writeProgress(key, finished ? -1 : ms)),
+    );
+  }
 
   // 下一首预加载：剩余时长低于此阈值时提前缓存下一首，避免切歌空档
   // null 表示关闭预加载。默认 10 秒，可由设置更新。
@@ -160,15 +298,36 @@ class AudioPlayerService {
     return;
   }
 
+  void _updateDownloadPriority() {
+    final player = _player;
+    final starving =
+        player.playing &&
+        player.processingState != ProcessingState.completed &&
+        (player.processingState == ProcessingState.buffering ||
+            player.processingState == ProcessingState.loading ||
+            (networkSession != null &&
+                !networkSession!.completed &&
+                bufferAhead < const Duration(seconds: 5) &&
+                player.bufferedPosition <
+                    (player.duration ?? const Duration(days: 1))));
+    DownloadService.instance.playbackBusy(starving);
+    if (starving && CacheService.preloading && _prefetchedNextHash != null) {
+      _resetPreload();
+      _status = '正在优先缓冲当前音轨';
+    }
+  }
+
   void _setupPlayerListeners() {
     // 预加载下一首：当前剩余时长低于阈值时，后台提前缓存队列中下一首
     _player.positionStream.listen((position) {
+      _updateDownloadPriority();
       _maybePreloadNextTrack(position, _player.duration);
       _checkpointPlaybackSession(position);
     });
 
     // Listen to player state changes
     _player.playerStateStream.listen((state) {
+      _updateDownloadPriority();
       if (state.processingState == ProcessingState.completed) {
         {
           // Other platforms: Use simple direct handling
@@ -260,17 +419,13 @@ class AudioPlayerService {
 
     final expected = _loadGeneration + 1;
     try {
-      if (!await _loadTrack(tracks[_currentIndex]) ||
+      if (!await _loadTrack(tracks[_currentIndex], resumeAt: resumeAt) ||
           expected != _loadGeneration) {
         return false;
       }
     } catch (_) {
       if (expected == _loadGeneration) await clearQueue();
       rethrow;
-    }
-    if (resumeAt != null) {
-      await seek(resumeAt);
-      if (expected != _loadGeneration) return false;
     }
     if (autoPlay) await play();
     return expected == _loadGeneration;
@@ -292,8 +447,15 @@ class AudioPlayerService {
     AudioTrack track, {
     bool emitCurrentTrack = true,
     bool deferRemote = false,
+    bool? forceSmooth,
+    CachingStreamAudioSource? prepared,
+    Duration? resumeAt,
   }) async {
+    if (!AudioTools.setLoop(null)) throw StateError('无法取消上一首的循环');
+    _leaveTrack();
     final generation = ++_loadGeneration;
+    final positionKey = positionKeyFor(track, _sessionOwnerKey);
+    final useSmooth = forceSmooth ?? (StorageService.getBool('smooth_audio') == true);
     final localPath = LocalFileUrl.pathFromUrl(track.url);
     final sourceUri = Uri.tryParse(track.url);
     final sourceKind = localPath != null
@@ -310,7 +472,18 @@ class AudioPlayerService {
     _prefetchedNextHash = null;
     CacheService.playingHash = track.hash;
     CacheService.schedule();
-    CacheService.cancelPreloads(keepHash: track.hash);
+    _direct = false;
+    _status = '等待播放条件';
+    _retryAfter = null;
+    ++_preloadVersion;
+    CacheService.cancelPreloads(
+      keepHash:
+          useSmooth &&
+              track.smoothUri != null &&
+              track.hash != null
+          ? track.smoothHash
+          : track.hash,
+    );
     _sessionCompleted = false;
     _lastSessionPositionMs = 0;
 
@@ -323,6 +496,11 @@ class AudioPlayerService {
     // Reset completion flag for new track (macOS specific)
 
     try {
+      // 播放中换源会沿用上一个音源的播放状态，先暂停以免定位前播出开头。
+      if (_player.playing) {
+        await _player.pause();
+        if (generation != _loadGeneration) return false;
+      }
       await _releaseStream();
       if (generation != _loadGeneration) return false;
       // 清理上一首歌创建的临时文件
@@ -367,9 +545,8 @@ class AudioPlayerService {
       // 如果不是本地文件，且有 hash，尝试使用缓存
       if (!loaded && track.hash != null && track.hash!.isNotEmpty) {
         final streamUrl = fallbackStreamUrl ?? track.url;
-        audioFilePath = await CacheService.settleAudioCacheDownload(
-          track.hash!,
-        );
+        audioFilePath = forceSmooth == true ? null :
+            await CacheService.settleAudioCacheDownload(track.hash!);
 
         if (generation != _loadGeneration) return false;
         if (audioFilePath != null) {
@@ -377,9 +554,7 @@ class AudioPlayerService {
         }
 
         if (generation != _loadGeneration) return false;
-        final low = StorageService.getBool('smooth_audio') == true
-            ? track.smoothUri
-            : null;
+        final low = useSmooth ? track.smoothUri : null;
         if (!loaded && low != null) {
           final cached = await CacheService.settleAudioCacheDownload(
             track.smoothHash,
@@ -388,15 +563,17 @@ class AudioPlayerService {
           if (cached != null) {
             CacheService.playingHash = track.smoothHash;
             loaded = await _tryPlayCachedAudio(
-              cached, track.copyWith(hash: track.smoothHash),
+              cached,
+              track.copyWith(hash: track.smoothHash),
             );
           }
         }
         if (!loaded) {
           try {
             if (generation != _loadGeneration) return false;
-            final source = CachingStreamAudioSource(
+            final source = prepared ?? CachingStreamAudioSource(
               uri: low ?? Uri.parse(streamUrl),
+              mediaDuration: track.duration,
               hash: low == null ? track.hash! : track.smoothHash,
               originalUri: low == null ? null : Uri.parse(streamUrl),
               originalHash: track.hash,
@@ -413,6 +590,7 @@ class AudioPlayerService {
           } catch (error) {
             if (generation != _loadGeneration) return false;
             await _releaseStream();
+            if (prepared != null) rethrow;
             _log.captureOutput('[Audio] 构建缓存流失败，回退到直接流式: $error');
           }
         }
@@ -422,11 +600,25 @@ class AudioPlayerService {
       if (!loaded) {
         final streamUrl = fallbackStreamUrl ?? track.url;
         CacheService.playingHash = track.hash;
+        _direct = true;
         await _player.setUrl(streamUrl, preload: !deferRemote);
         _log.captureOutput('[Audio] 使用远端播放地址');
       }
 
       if (generation != _loadGeneration) return false;
+      // 启动恢复由原会话负责。历史页显式指定的位置（包括零）优先。
+      if (!_isRestoringSession) {
+        await _sessionWrite;
+        if (generation != _loadGeneration) return false;
+        final saved = StorageService.getSetting<int>(positionKey) ?? 0;
+        final target = resumeAt ?? Duration(milliseconds: saved);
+        final length = duration;
+        if (target > Duration.zero &&
+            (length == null || length <= Duration.zero || target < length)) {
+          await _player.seek(target);
+          if (generation != _loadGeneration) return false;
+        }
+      }
       // Do not replace system Now Playing metadata until the source itself is
       // known to be usable. Metadata failure must not invalidate playable audio.
       try {
@@ -454,6 +646,7 @@ class AudioPlayerService {
     // Publish and persist only after the source is ready. A failed URL or a
     // missing local file must never become the app's current resumable track.
     if (generation != _loadGeneration) return false;
+    _loadedPositionKey = positionKey;
     if (emitCurrentTrack) {
       _currentTrackController.add(track);
     }
@@ -519,7 +712,8 @@ class AudioPlayerService {
 
   // Handle track completion logic
   Future<void> _handleTrackCompletion() async {
-    if (_sessionCompleted || _handlingTrackCompletion) return;
+    if (_sessionCompleted || _handlingTrackCompletion || _isSwitchingTrack) return;
+    _leaveTrack(completed: true);
     _handlingTrackCompletion = true;
     try {
       if (_appLoopMode == LoopMode.one) {
@@ -547,83 +741,116 @@ class AudioPlayerService {
     }
   }
 
-  // 预加载下一首：当当前曲目接近播放结束（剩余 < _preloadThreshold），
-  // 在后台提前把下一首流式音频拉到缓存，切歌时即可命中本地缓存，避免卡顿空档。
-  // 单曲循环、本地文件、已缓存曲目均自动跳过，不影响正常播放逻辑。
-  void _maybePreloadNextTrack(Duration position, Duration? duration) {
-    if (_isSwitchingTrack || !_player.playing) return;
-    final threshold = _preloadThreshold;
-    if (threshold == null || threshold <= Duration.zero) return;
-    if (_appLoopMode == LoopMode.one) return;
-    if (duration == null || duration <= Duration.zero) return;
-
-    final remaining = duration - position;
-    if (remaining > threshold || remaining <= Duration.zero) return;
-    // 优先保证当前播放。缓冲不足时推迟下一首预取。
-    if (_streamSource != null &&
-        _player.bufferedPosition < duration &&
-        _player.bufferedPosition - position < const Duration(seconds: 5)) {
-      return;
-    }
-
-    if (!hasNext) return;
-    final nextTrack = _queue[_currentIndex + 1];
-
-    final hash = nextTrack.hash;
-    final url = nextTrack.url;
-    if (hash == null || hash.isEmpty) return;
-
-    // 本地文件 / 已预取过 / 已缓存：无需再次预取
-    if (_prefetchedNextHash == hash || _streamSource?.hash == hash) return;
-
-    final localPath = LocalFileUrl.pathFromUrl(url);
-    if (localPath != null) return; // 本地文件，秒加载，无需预取
-
-    _prefetchedNextHash = hash;
-    unawaited(_preloadNextTrackToCache(nextTrack));
+  // 复用当前播放队列和缓存服务，一次只预取一首。
+  static bool preloadReady({
+    required Duration remaining,
+    required Duration threshold,
+    required Duration ahead,
+    required bool local,
+    required bool early,
+  }) {
+    if (remaining <= Duration.zero || threshold <= Duration.zero) return false;
+    if (local && early) return true;
+    return remaining <= threshold &&
+        (local || ahead >= remaining || ahead >= const Duration(seconds: 5));
   }
 
-  Future<void> _preloadNextTrackToCache(AudioTrack track) async {
-    final generation = _loadGeneration;
-    final hash = track.hash;
-    if (hash == null || hash.isEmpty) return;
-    final url = track.url;
-
-    var succeeded = false;
-    try {
-      // 若已命中缓存（含已下载文件），直接跳过
-      final cached = await CacheService.getCachedAudioFile(hash);
-      if (generation != _loadGeneration || _prefetchedNextHash != hash) return;
-      if (cached != null) {
-        _log.captureOutput('[Audio] 下一首已缓存，无需预加载: ${track.title}');
-        succeeded = true;
-        return;
+  void _maybePreloadNextTrack(Duration position, Duration? duration) {
+    if (_isSwitchingTrack ||
+        !_player.playing ||
+        duration == null ||
+        !hasNext ||
+        _preloadThreshold == null ||
+        _appLoopMode == LoopMode.one)
+      return;
+    final local =
+        (!_direct && _streamSource == null) ||
+        networkSession?.completed == true;
+    if (!local &&
+        bufferAhead < const Duration(seconds: 3) &&
+        duration - position > bufferAhead) {
+      if (CacheService.preloading) {
+        _resetPreload();
+        _status = '缓冲不足，已让出带宽';
       }
+      return;
+    }
+    if (_prefetchedNextHash != null ||
+        (_retryAfter?.isAfter(DateTime.now()) ?? false))
+      return;
+    if (!preloadReady(
+      remaining: duration - position,
+      threshold: _preloadThreshold!,
+      ahead: bufferAhead,
+      local: local,
+      early: smartPreload,
+    ))
+      return;
+    final count = local && smartPreload ? preloadCount : 1;
+    final next = _queue.skip(_currentIndex + 1);
+    final folder = currentTrack?.sourcePath;
+    final tracks =
+        (count == 0
+                ? next.takeWhile(
+                    (t) =>
+                        t.workId == currentTrack?.workId &&
+                        p.dirname(t.sourcePath ?? '') ==
+                            p.dirname(folder ?? ''),
+                  )
+                : next.take(count))
+            .toList();
+    _prefetchedNextHash = tracks.firstOrNull?.id ?? '';
+    unawaited(_preloadTracks(tracks, _preloadVersion));
+  }
 
-      // 复用 CacheService 的下载 + finalize 流程，把整首流式音频写到本地缓存
-
-      _log.captureOutput('[Audio] 开始预加载下一首: ${track.title}');
+  Future<void> _preloadTracks(List<AudioTrack> tracks, int version) async {
+    var done = 0;
+    for (final track in tracks) {
+      if (version != _preloadVersion) return;
+      final hash = track.hash;
+      if (hash == null ||
+          hash.isEmpty ||
+          hash == _streamSource?.hash ||
+          LocalFileUrl.pathFromUrl(track.url) != null)
+        continue;
       final low = StorageService.getBool('smooth_audio') == true
           ? track.smoothUri
           : null;
-      final cachedPath = await CacheService.cacheAudioFile(
-        hash: low == null ? hash : track.smoothHash,
-        url: low?.toString() ?? url,
-      );
-      if (cachedPath == null) {
-        _log.captureOutput('[Audio] 预加载下一首未完成: ${track.title}');
+      final key = low == null ? hash : track.smoothHash;
+      if (DownloadService.instance.tasks.any(
+        (t) =>
+            t.hash == hash &&
+            (t.status == DownloadStatus.downloading ||
+                t.status == DownloadStatus.pending),
+      ))
+        continue;
+      _status = '正在预加载 · 已完成 $done 首';
+      if (_appLoopMode == LoopMode.one || !_player.playing) {
+        _prefetchedNextHash = null;
+        _status = '等待继续播放';
         return;
       }
-      succeeded = true;
-      _log.captureOutput('[Audio] 预加载下一首完成: ${track.title}');
-    } catch (e) {
-      _log.captureOutput('[Audio] 预加载下一首失败: ${track.title} - $e');
-    } finally {
-      if (!succeeded &&
-          generation == _loadGeneration &&
-          _prefetchedNextHash == hash) {
+      final cached =
+          await CacheService.getCachedAudioFile(hash) ??
+          (low == null ? null : await CacheService.getCachedAudioFile(key));
+      if (version != _preloadVersion) return;
+      final result =
+          cached ??
+          await CacheService.cacheAudioFile(
+            hash: key,
+            url: low?.toString() ?? track.url,
+          );
+      if (version != _preloadVersion) return;
+      if (result == null) {
+        _retryAfter = DateTime.now().add(const Duration(seconds: 30));
         _prefetchedNextHash = null;
+        _status = '暂时失败，稍后重试';
+        return;
       }
+      done++;
+    }
+    if (version == _preloadVersion) {
+      _status = done == 0 ? '无需预取' : '已就绪 $done 首';
     }
   }
 
@@ -633,6 +860,10 @@ class AudioPlayerService {
 
     // macOS specific: Ensure completion check timer is running
 
+    final track = currentTrack;
+    if (track != null && !_isSwitchingTrack) {
+      _loadedPositionKey ??= positionKeyFor(track, _sessionOwnerKey);
+    }
     final playback = _player.play();
     _updatePlaybackState();
     await persistPlaybackPosition();
@@ -656,13 +887,14 @@ class AudioPlayerService {
   }
 
   Future<void> stop() async {
+    _leaveTrack();
+    AudioTools.setLoop(null);
     ++_loadGeneration;
     CacheService.playingHash = null;
     CacheService.schedule();
     _isSwitchingTrack = false;
     _trackLoadingController.add(false);
-    _prefetchedNextHash = null;
-    CacheService.cancelPreloads();
+    _resetPreload();
     await _streamSource?.stop();
     await _player.stop();
     CacheService.schedule();
@@ -673,6 +905,12 @@ class AudioPlayerService {
   Future<void> seek(Duration position) async {
     // macOS specific: Reset completion flag when seeking to allow new completion detection
 
+    final region = AudioTools.loop.value;
+    if (region != null &&
+        (position.inMilliseconds < region.start ||
+            position.inMilliseconds >= region.end)) {
+      AudioTools.setLoop(null);
+    }
     await _player.seek(position);
     _updatePlaybackState();
     await persistPlaybackPosition();
@@ -683,22 +921,14 @@ class AudioPlayerService {
     final totalDuration = _player.duration;
     if (totalDuration != null) {
       final newPosition = currentPosition + duration;
-      await _player.seek(
-        newPosition > totalDuration ? totalDuration : newPosition,
-      );
-      _updatePlaybackState();
-      await persistPlaybackPosition();
+      await seek(newPosition > totalDuration ? totalDuration : newPosition);
     }
   }
 
   Future<void> seekBackward(Duration duration) async {
     final currentPosition = _player.position;
     final newPosition = currentPosition - duration;
-    await _player.seek(
-      newPosition < Duration.zero ? Duration.zero : newPosition,
-    );
-    _updatePlaybackState();
-    await persistPlaybackPosition();
+    await seek(newPosition < Duration.zero ? Duration.zero : newPosition);
   }
 
   Future<void> skipToNext() async {
@@ -745,6 +975,7 @@ class AudioPlayerService {
         ? _queue[_currentIndex].id
         : null;
 
+    _resetPreload();
     _queue.removeAt(index);
     _queueController.add(List.from(_queue));
 
@@ -788,6 +1019,7 @@ class AudioPlayerService {
         ? _queue[_currentIndex].id
         : null;
 
+    _resetPreload();
     final track = _queue.removeAt(oldIndex);
     _queue.insert(newIndex, track);
 
@@ -829,6 +1061,7 @@ class AudioPlayerService {
         continue;
       }
 
+      _resetPreload();
       _queue.add(track);
       final newIndex = _queue.length - 1;
       existingIndex[track.id] = newIndex;
@@ -893,9 +1126,11 @@ class AudioPlayerService {
     }
     final position = _player.position;
     _lastSessionPositionMs = position.inMilliseconds;
-    return _enqueueSessionWrite(
-      () => _playbackSessionStore.savePosition(position),
-    );
+    final key = _loadedPositionKey;
+    return _enqueueSessionWrite(() async {
+      await _playbackSessionStore.savePosition(position);
+      if (key != null) await _writeProgress(key, position.inMilliseconds);
+    });
   }
 
   Future<void> _clearPlaybackSession() {
@@ -961,7 +1196,7 @@ class AudioPlayerService {
     }
   }
 
-  String? _currentSessionOwnerKey() {
+  static String? _currentSessionOwnerKey() {
     final host = StorageService.getString(
       'server_host',
     )?.trim().replaceFirst(RegExp(r'/+$'), '').toLowerCase();
@@ -1026,6 +1261,7 @@ class AudioPlayerService {
   // Audio settings
   Future<void> setRepeatMode(LoopMode mode) async {
     // Store the mode at app level
+    _resetPreload();
     _appLoopMode = mode;
     // Always keep the player's loop mode off to prevent single-track looping
     // We handle all repeat logic in the app layer via playerStateStream listener
@@ -1090,6 +1326,7 @@ class AudioPlayerService {
     if (threshold != null && threshold < Duration.zero) {
       threshold = Duration.zero;
     }
+    _resetPreload();
     _preloadThreshold = threshold;
     if (threshold == null) {
       _prefetchedNextHash = null;
@@ -1102,6 +1339,9 @@ class AudioPlayerService {
 
   // Cleanup
   Future<void> dispose() async {
+    _leaveTrack();
+    _resetPreload();
+    DownloadService.instance.playbackBusy(false);
     ++_loadGeneration;
     CacheService.playingHash = null;
     CacheService.schedule();
