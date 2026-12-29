@@ -216,4 +216,6 @@ flutter build windows --release --dart-define=KILOGUARD_REPOSITORY=owner/repo
 
 感谢 [KikoFlu](https://github.com/pa-jesusf/KikoFlu/tree/v3.8.2)、[Flutter](https://github.com/flutter/flutter)、[mpv](https://github.com/mpv-player/mpv) 及所有相关开源项目和贡献者。
 
+感谢 LINUX DO 社区为开源项目提供交流与分享的空间。 [LINUX DO](https://linux.do/)
+
 连接第三方服务时，请遵守所选服务的使用规则，并仅访问或下载有权使用的内容。
