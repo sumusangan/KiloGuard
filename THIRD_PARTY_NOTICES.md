@@ -1,5 +1,7 @@
 # 第三方组件与许可
 
+安卓 2.0.0 的运行时组件、修改范围和许可见 [Android 声明](mobile/assets/legal/native.txt)、[just_audio MIT](mobile/third_party/just_audio/LICENSE) 和[发行材料](https://github.com/sumusangan/KiloGuard/releases/tag/v2.0.0)。以下为 Windows 版说明。
+
 应用基于 [KikoFlu v3.8.2](https://github.com/pa-jesusf/KikoFlu/tree/v3.8.2)，参见 [NOTICE](NOTICE) 和 [GPLv3 全文](LICENSE)。本文件末尾收录随源码提供的四个本地依赖的许可原文，覆盖本项目使用的 Windows 适配版本。
 
 ## 构建时获取的组件

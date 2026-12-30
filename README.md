@@ -1,10 +1,11 @@
 <div align="center">
   <img src="assets/icons/app_icon_login.png" alt="KiloGuard 图标" width="96" />
   <h1>KiloGuard</h1>
-  <p>面向 Windows 的 Kikoeru 音频客户端</p>
+  <p>适用于 Android 和 Windows 的 Kikoeru 音频客户端</p>
   <p>在线与本地播放 · 多标签浏览 · 片段收藏 · 安全模式</p>
   <p>
-    <a href="https://github.com/sumusangan/KiloGuard/releases/download/v1.3.1/kiloguard-1.3.1-online-setup.exe">下载 v1.3.1 安装器</a> ·
+    <a href="https://github.com/sumusangan/KiloGuard/releases/download/v1.3.1/kiloguard-1.3.1-online-setup.exe">Windows v1.3.1 安装器</a> ·
+    <a href="https://github.com/sumusangan/KiloGuard/releases/download/v2.0.0/kiloguard-2.0.0-android.apk">Android v2.0.0 APK</a> ·
     <a href="#安装">ZIP 与安装说明</a> ·
     <a href="#快速开始">快速开始</a> ·
     <a href="#从源码构建">源码构建</a> ·
@@ -12,11 +13,21 @@
   </p>
 </div>
 
-KiloGuard 是基于 [KikoFlu v3.8.2](https://github.com/pa-jesusf/KikoFlu/tree/v3.8.2) 独立维护的 Windows x64 客户端。连接兼容的 Kikoeru 服务后，可以浏览作品、在线播放、保存下载，并按需要隐藏播放信息或绑定音频输出设备。
+KiloGuard 是基于 [KikoFlu v3.8.2](https://github.com/pa-jesusf/KikoFlu/tree/v3.8.2) 独立维护的 Android 和 Windows x64 客户端。连接兼容的 Kikoeru 服务后，可以浏览作品、在线播放、保存下载，并按需要隐藏播放信息或绑定音频输出设备。
 
 项目使用 Flutter 构建，按 **GNU GPL 第 3 版**开源。感谢 Meteor-Sage 和上游项目的所有贡献者。KiloGuard 与 KikoFlu、ASMR.ONE 均无官方隶属关系。
 
-## 功能概览
+## Android 2.0.0
+
+[下载通用 APK](https://github.com/sumusangan/KiloGuard/releases/download/v2.0.0/kiloguard-2.0.0-android.apk) · [校验与源码](https://github.com/sumusangan/KiloGuard/releases/tag/v2.0.0) · [安装、迁移与构建](mobile/README.md) · [隐私说明](mobile/assets/legal/privacy.txt)
+
+支持 Android 7.0 及以上。提供在线播放、下载与离线收听、逐轨续播、收藏与备份、波形、片段循环、均衡器、字幕翻译和安全模式。安卓端内置 Media3 播放支持。
+
+**内部测试版用户请先导出并核实备份。** 正式签名不同，无法覆盖安装同包名测试版。卸载前请另存需要保留的音频，备份文件不含音频。详细步骤见上方迁移说明。
+
+安卓和 Windows 独立发布。仓库的 Latest 入口保留给 Windows 更新器，安卓请使用上方链接。下列安装、快捷键、缓存及构建说明适用于 Windows。
+
+## Windows 功能概览
 
 | 功能 | 说明 |
 |---|---|
@@ -212,7 +223,7 @@ flutter build windows --release --dart-define=KILOGUARD_REPOSITORY=owner/repo
 
 ## 许可与致谢
 
-本项目按 [GNU GPL 第 3 版](LICENSE)发布。项目来源、署名及修改说明见 [NOTICE](NOTICE)，第三方组件及独立音频组件的许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 和 [COPYING.LESSER](COPYING.LESSER)。再分发时请保留相应声明，并提供匹配的源码材料。
+本项目按 [GNU GPL 第 3 版](LICENSE)发布。根目录的 [COPYING.LESSER](COPYING.LESSER) 仅用于说明 Windows 外置音频组件的 LGPLv3 许可，安卓包不包含 mpv。项目来源、署名及修改说明见 [NOTICE](NOTICE)，第三方组件及独立音频组件的许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 和 [COPYING.LESSER](COPYING.LESSER)。再分发时请保留相应声明，并提供匹配的源码材料。
 
 感谢 [KikoFlu](https://github.com/pa-jesusf/KikoFlu/tree/v3.8.2)、[Flutter](https://github.com/flutter/flutter)、[mpv](https://github.com/mpv-player/mpv) 及所有相关开源项目和贡献者。
 
